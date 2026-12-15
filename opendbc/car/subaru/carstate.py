@@ -1,13 +1,17 @@
 import copy
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
+
+
+ButtonType = structs.CarState.ButtonEvent.Type
+CRUISE_BUTTONS = {"Main": ButtonType.mainCruise, "Set": ButtonType.setCruise, "Resume": ButtonType.resumeCruise}
 
 
 class CarState(CarStateBase, MadsCarState, SnGCarState):
@@ -18,6 +22,7 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.shifter_values = can_define.dv["Transmission"]["Gear"]
 
+    self.cruise_buttons_prev = dict.fromkeys(CRUISE_BUTTONS, 0)
     self.angle_rate_calulator = CanSignalRateCalculator(50)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
@@ -64,7 +69,9 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
     cp_transmission = cp_alt if self.CP.flags & SubaruFlags.HYBRID else cp
     can_gear = int(cp_transmission.vl["Transmission"]["Gear"])
-    ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))
+    gear = self.shifter_values.get(can_gear)
+    # Report numbered manual gears without expanding DRIVABLE_GEARS.
+    ret.gearShifter = structs.CarState.GearShifter.manumatic if gear in ("1", "2", "3", "4", "5", "6") else self.parse_gear_shifter(gear)
 
     if not (self.CP.flags & SubaruFlags.LKAS_ANGLE):
       ret.steeringAngleDeg = cp.vl["Steering_Torque"]["Steering_Angle"]
@@ -112,6 +119,8 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
                         cp.vl["BodyInfo"]["DOOR_OPEN_RL"],
                         cp.vl["BodyInfo"]["DOOR_OPEN_FR"],
                         cp.vl["BodyInfo"]["DOOR_OPEN_FL"]])
+    if self.CP.carFingerprint == CAR.SUBARU_OUTBACK:
+      ret.doorOpen |= bool(cp.vl["BodyInfo"]["DOOR_OPEN_TRUNK"])
     ret.steerFaultPermanent = cp.vl["Steering_Torque"]["Steer_Error_1"] == 1
 
     if self.CP.flags & SubaruFlags.PREGLOBAL:
@@ -143,6 +152,16 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:
       self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
 
+    if self.CP.flags & SubaruFlags.HAS_CRUISE_BUTTONS:
+      # Process every received sample so a tap within one control tick isn't lost.
+      buttons = cp_alt.vl_all["Cruise_Buttons"]
+      events = []
+      for sample in zip(*(buttons[name] for name in CRUISE_BUTTONS), strict=True):
+        for (name, button_type), value in zip(CRUISE_BUTTONS.items(), sample, strict=True):
+          events.extend(create_button_events(int(value), self.cruise_buttons_prev[name], {1: button_type}))
+          self.cruise_buttons_prev[name] = int(value)
+      ret.buttonEvents = events
+
     MadsCarState.update_mads(self, ret, can_parsers)
     SnGCarState.update_sng(self, ret, can_parsers)
 
@@ -150,8 +169,9 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
   @staticmethod
   def get_can_parsers(CP, CP_SP):
+    alt_messages = [("Cruise_Buttons", float("nan"))] if CP.flags & SubaruFlags.HAS_CRUISE_BUTTONS else []
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.main),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.camera),
-      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.alt)
+      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_messages, CanBus.alt)
     }

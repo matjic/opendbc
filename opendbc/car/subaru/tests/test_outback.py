@@ -1,0 +1,62 @@
+import unittest
+
+from opendbc.can import CANPacker
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.subaru.interface import CarInterface
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
+
+Button = structs.CarState.ButtonEvent.Type
+
+
+class TestOutback(unittest.TestCase):
+  def setUp(self):
+    fp = gen_empty_fingerprint()
+    fp[CanBus.alt][0x146] = 8
+    model = CAR.SUBARU_OUTBACK
+    cp = CarInterface.get_params(model, fp, [], False, False, False)
+    sp = CarInterface.get_params_sp(cp, model, fp, [], False, False, False)
+    self.assertFalse(sp.intelligentCruiseButtonManagementAvailable)
+    self.assertTrue(sp.pcmCruiseSpeed)
+    self.ci = CarInterface(cp, sp)
+    self.packer = CANPacker(DBC[model][Bus.pt])
+    self.ci.CS.update(self.ci.can_parsers)
+    self.now = 0
+
+  def update(self, *frames):
+    self.now += 10_000_000
+    for parser in self.ci.can_parsers.values():
+      parser.update([(self.now, frames)])
+    return self.ci.CS.update(self.ci.can_parsers)[0]
+
+  def test_no_stop_and_go_subscription(self):
+    self.assertNotIn("Brake_Pedal", self.ci.can_parsers[Bus.pt].vl)
+
+  def test_optional_buttons(self):
+    cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
+    self.assertFalse(cp.flags & SubaruFlags.HAS_CRUISE_BUTTONS)
+    for name, button in (("Main", Button.mainCruise), ("Set", Button.setCruise), ("Resume", Button.resumeCruise)):
+      for pressed, count in ((True, 1), (True, 0), (False, 1), (False, 0)):
+        cs = self.update(self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {name: int(pressed)}))
+        self.assertEqual([(e.type, e.pressed) for e in cs.buttonEvents], [(button, pressed)] * count)
+        self.assertFalse(self.ci.CS.update_button_enable(cs.buttonEvents))
+
+  def test_tap_and_lkas_in_one_tick(self):
+    cs = self.update(self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Set": 1}),
+                     self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Set": 0}),
+                     self.packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"LKAS_Dash_State": 1}))
+    self.assertEqual([(e.type, e.pressed) for e in cs.buttonEvents],
+                     [(Button.setCruise, True), (Button.setCruise, False), (Button.lkas, True)])
+    self.assertEqual(len(self.update().buttonEvents), 0)
+
+  def test_liftgate(self):
+    for signal in ("DOOR_OPEN_TRUNK", "DOOR_OPEN_FL"):
+      for opened in (True, False):
+        cs = self.update(self.packer.make_can_msg("BodyInfo", CanBus.main, {signal: int(opened)}))
+        self.assertEqual(cs.doorOpen, opened)
+
+  def test_numbered_gears(self):
+    gear = structs.CarState.GearShifter
+    for value in (137, 145, 153, 161, 169, 177, 121, 255):
+      cs = self.update(self.packer.make_can_msg("Transmission", CanBus.main, {"Gear": value}))
+      self.assertEqual(cs.gearShifter, {121: gear.drive, 255: gear.unknown}.get(value, gear.manumatic))
+    self.assertNotIn(gear.manumatic, self.ci.DRIVABLE_GEARS)

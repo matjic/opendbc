@@ -18,31 +18,23 @@ ButtonType = structs.CarState.ButtonEvent.Type
 class MadsCarState(MadsCarStateBase):
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
     super().__init__(CP, CP_SP)
-
-  @staticmethod
-  def create_lkas_button_events(cur_btn: int, prev_btn: int,
-                                buttons_dict: dict[int, structs.CarState.ButtonEvent.Type]) -> list[structs.CarState.ButtonEvent]:
-    events: list[structs.CarState.ButtonEvent] = []
-
-    if cur_btn == prev_btn:
-      return events
-
-    state_changes = [
-      {"pressed": prev_btn != cur_btn and cur_btn != 2 and not (prev_btn == 2 and cur_btn == 1)},
-      {"pressed": prev_btn != cur_btn and cur_btn == 2 and cur_btn != 1},
-    ]
-
-    for change in state_changes:
-      if change["pressed"]:
-        events.append(structs.CarState.ButtonEvent(pressed=change["pressed"],
-                                                   type=buttons_dict.get(cur_btn, ButtonType.unknown)))
-    return events
+    self.lkas_pressed = False
 
   def update_mads(self, ret: structs.CarState, can_parsers: dict[StrEnum, CANParser]) -> None:
-    cp_cam = can_parsers[Bus.cam]
+    if self.CP.flags & SubaruFlags.PREGLOBAL:
+      return
 
     self.prev_lkas_button = self.lkas_button
-    if not self.CP.flags & SubaruFlags.PREGLOBAL:
-      self.lkas_button = int(cp_cam.vl["ES_LKAS_State"]["LKAS_Dash_State"])
+    self.lkas_button = int(can_parsers[Bus.cam].vl["ES_LKAS_State"]["LKAS_Dash_State"])
 
-    ret.buttonEvents = self.create_lkas_button_events(self.lkas_button, self.prev_lkas_button, {1: ButtonType.lkas})
+    # Only Off -> Ready starts a press. Ready and Active can alternate without driver input.
+    was_pressed = self.lkas_pressed
+    if self.prev_lkas_button == 0 and self.lkas_button == 1:
+      self.lkas_pressed = True
+    elif self.lkas_button not in (1, 2):  # Off or unclassified
+      self.lkas_pressed = False
+
+    if was_pressed != self.lkas_pressed:
+      # Replacing a Cap'n Proto list invalidates references to its elements.
+      events = [event.to_dict() for event in ret.buttonEvents]
+      ret.buttonEvents = [*events, structs.CarState.ButtonEvent(type=ButtonType.lkas, pressed=self.lkas_pressed)]

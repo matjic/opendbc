@@ -86,9 +86,15 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, MSG_SUBARU_ES_LKAS_State, SUBARU_CAM_BUS)) {
     int lkas_hud = (msg->data[2] & 0x0CU) >> 2U;
-    if (lkas_hud >= 1) {
+    // Match the host's Off -> Ready edge. Active and unclassified states cannot initiate a press.
+    if ((lkas_hud == 1) && !safety.subaru_lkas_nonzero) {
       safety.mads_button_press = MADS_BUTTON_PRESSED;
+    } else if ((lkas_hud == 0) || (lkas_hud == 3)) {
+      safety.mads_button_press = MADS_BUTTON_NOT_PRESSED;
+    } else {
+      // Hold the previous button state through Ready/Active transitions.
     }
+    safety.subaru_lkas_nonzero = lkas_hud != 0;
   }
 
   // enter controls on rising edge of ACC, exit controls on ACC off
@@ -148,10 +154,11 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
   if (msg->addr == MSG_SUBARU_ES_Distance) {
     uint32_t cruise_throttle = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
     bool cruise_cancel = GET_BIT(msg, 56U);
+    bool cruise_set = GET_BIT(msg, 57U);
+    bool cruise_resume = GET_BIT(msg, 58U);
 
-    // If openpilot is not controlling long, only allow ES_Distance for cruise cancel requests,
-    // (when Cruise_Cancel is true, and Cruise_Throttle is inactive)
-    violation = (cruise_throttle != (uint32_t)SUBARU_LONG_LIMITS.inactive_gas) || !cruise_cancel;
+    // Stock longitudinal only allows a standalone cancel with inactive throttle.
+    violation = (cruise_throttle != (uint32_t)SUBARU_LONG_LIMITS.inactive_gas) || !cruise_cancel || cruise_set || cruise_resume;
   }
 
   if (violation) {

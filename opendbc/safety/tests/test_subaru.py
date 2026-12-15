@@ -74,7 +74,7 @@ class TestSubaruSafetyBase(common.CarSafetyTest):
     return self.packer.make_can_msg_safety("CruiseControl", self.ALT_MAIN_BUS, values)
 
   def _lkas_button_msg(self, lkas_pressed=False, lkas_hud=0):
-    values = {"LKAS_Dash_State": 2 if lkas_pressed else lkas_hud}
+    values = {"LKAS_Dash_State": 1 if lkas_pressed else lkas_hud}
     return self.packer.make_can_msg_safety("ES_LKAS_State", SUBARU_CAM_BUS, values)
 
   def test_enable_control_allowed_with_mads_button(self):
@@ -84,18 +84,47 @@ class TestSubaruSafetyBase(common.CarSafetyTest):
           with self.subTest("mads_button_press", button_state=mads_button_press):
             self.safety.set_mads_params(enable_mads, False, False)
 
+            self._rx(self._lkas_button_msg(False))
             self._rx(self._lkas_button_msg(False, mads_button_press))
-            self.assertEqual(enable_mads and mads_button_press in range(1, 4),
+            self.assertEqual(enable_mads and mads_button_press == 1,
                              self.safety.get_controls_allowed_lateral())
+
+  def test_lkas_reengage_after_brake(self):
+    self.safety.set_mads_params(True, True, False)
+    for _ in range(2):
+      self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=0)))
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+      self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=1)))
+      self.assertTrue(self.safety.get_controls_allowed_lateral())
+      self.assertTrue(self._rx(self._user_brake_msg(True)))
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+      self.assertTrue(self._rx(self._user_brake_msg(False)))
+      # Changes between active and ready do not constitute another press.
+      for hud in (1, 2, 1, 0, 2, 1, 0, 3, 1):
+        self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=hud)))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+
 class TestSubaruStockLongitudinalSafetyBase(TestSubaruSafetyBase):
-  def _cancel_msg(self, cancel, cruise_throttle=0):
-    values = {"Cruise_Cancel": cancel, "Cruise_Throttle": cruise_throttle}
+  def _cancel_msg(self, cancel, cruise_throttle=0, cruise_set=False, cruise_resume=False):
+    values = {"Cruise_Cancel": cancel, "Cruise_Throttle": cruise_throttle, "Cruise_Set": cruise_set, "Cruise_Resume": cruise_resume}
     return self.packer.make_can_msg_safety("ES_Distance", self.ALT_MAIN_BUS, values)
 
   def test_cancel_message(self):
     # test that we can only send the cancel message (ES_Distance) with inactive throttle (1818) and Cruise_Cancel=1
     for cancel in [True, False]:
       self._generic_limit_safety_check(partial(self._cancel_msg, cancel), self.INACTIVE_GAS, self.INACTIVE_GAS, 0, 2**12, 1, self.INACTIVE_GAS, cancel)
+
+  def test_cancel_excludes_set_and_resume(self):
+    for allowed in (False, True):
+      self.safety.set_controls_allowed(allowed)
+      for cruise_set in (False, True):
+        for cruise_resume in (False, True):
+          with self.subTest(allowed=allowed, cruise_set=cruise_set, cruise_resume=cruise_resume):
+            msg = self._cancel_msg(True, self.INACTIVE_GAS, cruise_set, cruise_resume)
+            self.assertEqual(self._tx(msg), not (cruise_set or cruise_resume))
+
+
 class TestSubaruTorqueSafetyBase(TestSubaruSafetyBase, common.DriverTorqueSteeringSafetyTest, common.SteerRequestCutSafetyTest):
   MAX_RATE_UP = 50
   MAX_RATE_DOWN = 70

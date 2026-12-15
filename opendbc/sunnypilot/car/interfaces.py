@@ -17,7 +17,7 @@ from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.values import HondaFlags
 from opendbc.car.hyundai.values import HyundaiFlags
-from opendbc.car.subaru.values import SubaruFlags
+from opendbc.car.subaru.values import SubaruFlags, supports_subaru_stop_and_go
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
@@ -170,15 +170,13 @@ def _initialize_radar_tracks(CP: structs.CarParams, CP_SP: structs.CarParamsSP,
 
 
 def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
-  if CP.brand == 'subaru' and not CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID):
+  if supports_subaru_stop_and_go(CP):
     stop_and_go = int(params_dict.get("SubaruStopAndGo", 0)) == 1
     stop_and_go_manual_parking_brake = int(params_dict.get("SubaruStopAndGoManualParkingBrake", 0)) == 1
 
     if stop_and_go:
-      CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO.value
-    if stop_and_go_manual_parking_brake:
-      CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
-    if stop_and_go or stop_and_go_manual_parking_brake:
+      mode = SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE if stop_and_go_manual_parking_brake else SubaruFlagsSP.STOP_AND_GO
+      CP_SP.flags |= mode.value
       CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
 
 

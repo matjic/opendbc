@@ -339,6 +339,8 @@ typedef struct {
   bool hyundai_acc_main_on_tx;
   uint32_t hyundai_acc_main_on_mismatches;
 
+  bool subaru_lkas_nonzero;
+
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
   // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it

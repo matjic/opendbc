@@ -63,6 +63,7 @@ class SubaruFlags(IntFlag):
   SEND_INFOTAINMENT = 1
   DISABLE_EYESIGHT = 2
   HAS_BSM = 128  # blind spot monitoring
+  HAS_CRUISE_BUTTONS = 256
 
   # Static flags
   GLOBAL_GEN2 = 4
@@ -211,6 +212,21 @@ class CAR(Platforms):
     SUBARU_ASCENT.specs,
     flags=SubaruFlags.LKAS_ANGLE,
   )
+
+
+def supports_subaru_stop_and_go(CP: "CarParams | None" = None, *, platform: str | None = None) -> bool:
+  """Check a detected vehicle or a manually selected platform, including stale selections."""
+  if CP is not None:
+    if CP.brand != "subaru" or CP.dashcamOnly:
+      return False
+    platform = CP.carFingerprint
+
+  candidate = CAR.__members__.get(platform) if isinstance(platform, str) else None
+  if candidate is None:
+    return False
+
+  flags = candidate.config.flags | (CP.flags if CP is not None else 0)
+  return not (flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE))
 
 
 SUBARU_VERSION_REQUEST = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) + \
