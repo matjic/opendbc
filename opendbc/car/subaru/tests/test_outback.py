@@ -40,13 +40,45 @@ class TestOutback(unittest.TestCase):
         self.assertEqual([(e.type, e.pressed) for e in cs.buttonEvents], [(button, pressed)] * count)
         self.assertFalse(self.ci.CS.update_button_enable(cs.buttonEvents))
 
+  def hud(self, state):
+    return self.packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"LKAS_Dash_State": state})
+
+  def main(self, held=0, available=1):
+    return (self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Main": held}),
+            self.packer.make_can_msg("CruiseControl", CanBus.alt, {"Cruise_On": available}))
+
   def test_tap_and_lkas_in_one_tick(self):
+    self.update(*self.main(), self.hud(0))
+    self.update(*self.main(), self.hud(0))
     cs = self.update(self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Set": 1}),
                      self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Set": 0}),
                      self.packer.make_can_msg("ES_LKAS_State", CanBus.camera, {"LKAS_Dash_State": 1}))
     self.assertEqual([(e.type, e.pressed) for e in cs.buttonEvents],
                      [(Button.setCruise, True), (Button.setCruise, False), (Button.lkas, True)])
     self.assertEqual(len(self.update().buttonEvents), 0)
+
+  def test_main_restore_and_direction(self):
+    def edges(*frames):
+      return [b.pressed for b in self.update(*frames).buttonEvents if b.type == Button.lkas]
+    self.assertEqual(edges(*self.main(), self.hud(1)), [])
+    self.assertEqual(edges(self.hud(2)), [])
+    self.assertEqual(edges(self.hud(0)), [False])
+    self.assertEqual(edges(self.hud(1)), [])  # Bounce without a stable Off interval
+    self.assertEqual(edges(self.hud(0)), [False])
+    self.assertEqual(edges(self.hud(0)), [])
+    self.assertEqual(edges(*self.main(1), *self.main(0)), [])
+    self.now += 180_000_000
+    self.assertEqual(edges(*self.main(), self.hud(1)), [])
+    self.assertEqual(edges(self.hud(0), self.hud(1)), [False])
+    self.assertEqual(edges(self.hud(2), self.hud(1)), [])
+
+  def test_no_rise_after_lost_baseline(self):
+    for gap in (160_000_000, 300_000_000):
+      self.update(*self.main(), self.hud(0))
+      self.update(*self.main(), self.hud(0))
+      self.now += gap
+      frames = self.main() if gap > 250_000_000 else ()
+      self.assertEqual(len(self.update(*frames, self.hud(1)).buttonEvents), 0)
 
   def test_liftgate(self):
     for signal in ("DOOR_OPEN_TRUNK", "DOOR_OPEN_FL"):
