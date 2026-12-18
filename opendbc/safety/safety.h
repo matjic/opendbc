@@ -196,7 +196,12 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   // Handles gas, brake, and regen paddle
   generic_rx_checks();
 
+  const bool lateral_was_allowed = safety.controls_allowed_lateral;
   mads_state_update(safety.vehicle_moving, safety.acc_main_on, safety.controls_allowed, safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
+  // There may have been no steering frames during a disable or brake pause.
+  if (safety_setup.subaru_outback_lkas && !lateral_was_allowed && safety.controls_allowed_lateral) {
+    reset_steer_torque_cmd();
+  }
 
   // the relay malfunction hook runs on all incoming rx messages.
   // check all applicable tx msgs for liveness on sending bus.

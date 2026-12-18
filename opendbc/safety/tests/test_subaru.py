@@ -159,18 +159,130 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
 
   TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS)
 
-  def test_outback_off_blocks_torque_with_acc(self):
+  def _outback_init(self, *, mads=True, disengage=False, pause=False):
     self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | SubaruSafetyFlags.OUTBACK_LKAS)
-    self.safety.set_mads_params(True, False, False)
-    self.assertTrue(self._rx(self.packer.make_can_msg_safety("CruiseControl", SUBARU_ALT_BUS, {"Cruise_On": 1, "Cruise_Activated": 1})))
-    self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=2)))
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=0)))
-    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_mads_params(mads, disengage, pause)
+    self.now_us = 0
+
+  def _outback_sample(self, hud=None, *, acc=False, main=True, held=False, dt=100_000):
+    self.now_us += dt
+    self.safety.set_timer(self.now_us)
+    if held is not None:
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Main": held})))
+    if main is not None:
+      values = {"Cruise_On": main, "Cruise_Activated": acc}
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("CruiseControl", SUBARU_ALT_BUS, values)))
+    if hud is not None:
+      self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=hud)))
+
+  def _outback_enable(self, acc=False):
+    for hud in (0, 0, 1):
+      self._outback_sample(hud, acc=acc)
+      self.assertEqual(self.safety.get_controls_allowed_lateral(), hud == 1)
+
+  def test_outback_acc_does_not_enable_lateral(self):
+    for hud in (None, 0, 1, 2, 3):
+      with self.subTest(hud=hud):
+        self._outback_init()
+        self._outback_sample(hud)
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._outback_sample(hud, acc=True)
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._tx(self._torque_cmd_msg(1, True)))
+
+  def test_outback_off_blocks_torque_with_acc(self):
+    for acc_before_off in (False, True):
+      with self.subTest(acc_before_off=acc_before_off):
+        self._outback_init()
+        self._outback_enable()
+        self._outback_sample(2, acc=acc_before_off)
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        self._outback_sample(3, acc=acc_before_off)
+        self._outback_sample(0, acc=acc_before_off)
+        self._outback_sample(acc=True)
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._tx(self._torque_cmd_msg(1, True)))
+        self.assertFalse(self._tx(self._torque_cmd_msg(0, True)))
+        self.assertTrue(self._tx(self._torque_cmd_msg(0, False)))
+
+  def test_outback_torque_history_after_off(self):
+    for rejected in (False, True):
+      with self.subTest(rejected=rejected):
+        self._outback_init()
+        self._outback_enable(acc=True)
+        if not rejected:
+          for torque in (35, 70, 105):
+            self.assertTrue(self._tx(self._torque_cmd_msg(torque)))
+        self._outback_sample(0, acc=True)
+        if rejected:
+          for torque in (35, 70, 105):
+            self.assertFalse(self._tx(self._torque_cmd_msg(torque)))
+        # No neutral TX between Off and Ready. Rate limits must restart at zero.
+        self._outback_enable(acc=True)
+        self.assertFalse(self._tx(self._torque_cmd_msg(70)))
+        self.assertTrue(self._tx(self._torque_cmd_msg(35)))
+
+  def test_outback_stock_acc(self):
+    self._outback_init(mads=False)
+    self._outback_sample(0, acc=True)
+    self.assertTrue(self._tx(self._torque_cmd_msg(35)))
+    self._outback_sample(0, acc=False)
+    self.assertFalse(self._tx(self._torque_cmd_msg(35)))
+
+  def test_outback_ready_requires_stable_off(self):
+    for hud in (1, 2, 3):
+      with self.subTest(hud=hud):
+        self._outback_init()
+        for state in (0, hud, 1):
+          self._outback_sample(state)
+          self.assertFalse(self.safety.get_controls_allowed_lateral())
+    for change in ({"held": True}, {"main": False}):
+      with self.subTest(change=change):
+        self._outback_init()
+        self._outback_sample(0)
+        self._outback_sample(0)
+        self._outback_sample(**change)
+        self._outback_sample(1)
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._outback_sample(0, **change)
+        self._outback_sample(0)
+        self._outback_sample(1)
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_outback_freshness(self):
+    for source, limit in (({}, 250_000), ({"held": None}, 150_000), ({"main": None}, 150_000)):
+      for dt in (0, limit, limit + 1):
+        with self.subTest(source=source, dt=dt):
+          self._outback_init()
+          self._outback_sample(0)
+          self._outback_sample(0)
+          self._outback_sample(1, dt=dt, **source)
+          self.assertEqual(self.safety.get_controls_allowed_lateral(), dt == limit)
+
+  def test_outback_brake(self):
+    for disengage, pause in ((True, False), (False, True), (False, False)):
+      with self.subTest(disengage=disengage, pause=pause):
+        self._outback_init(disengage=disengage, pause=pause)
+        self.assertTrue(self._rx(self._user_brake_msg(True)))
+        self._outback_sample(acc=True)
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        for hud in (0, 0, 1):
+          self._outback_sample(hud, acc=True)
+        self.assertEqual(self.safety.get_controls_allowed_lateral(), not (disengage or pause))
+        self.assertTrue(self._rx(self._user_brake_msg(False)))
+        self.assertEqual(self.safety.get_controls_allowed_lateral(), not (disengage or pause))
+
+  def test_outback_off_cancels_brake_pause(self):
+    self._outback_init(pause=True)
+    self._outback_enable()
+    self.assertTrue(self._rx(self._user_brake_msg(True)))
     self.assertFalse(self.safety.get_controls_allowed_lateral())
-    self.assertFalse(self._tx(self._torque_cmd_msg(1, True)))
-    self.assertFalse(self._tx(self._torque_cmd_msg(0, True)))
-    self.assertTrue(self._tx(self._torque_cmd_msg(0, False)))
+    self._outback_sample(0)
+    self.assertTrue(self._rx(self._user_brake_msg(False)))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
 
 
 if __name__ == "__main__":

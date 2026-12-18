@@ -8,7 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 from enum import StrEnum
 from opendbc.car import Bus, structs
 
-from opendbc.car.subaru.values import CAR, SubaruFlags
+from opendbc.car.subaru.values import SubaruFlags, uses_directional_lkas
 from opendbc.sunnypilot.mads_base import MadsCarStateBase
 from opendbc.can.parser import CANParser
 
@@ -48,10 +48,12 @@ class MadsCarState(MadsCarStateBase):
     switch_ns = alt.ts_nanos["Cruise_Buttons"]["Main"]
     cruise_ns = alt.ts_nanos["CruiseControl"]["Cruise_On"]
     stable = (ret.cruiseState.available and not alt.vl["Cruise_Buttons"]["Main"] and
-              all(ts > 0 and abs(now - ts) <= MAIN_GAP_NS for ts in (switch_ns, cruise_ns)))
+              all(ts > 0 and 0 <= now - ts <= MAIN_GAP_NS for ts in (switch_ns, cruise_ns)))
     if not continuous or not stable or len(samples) != 1:
       self._off_samples = 0
-    rising = self._off_samples >= 2 and self.lkas_button == 1
+    # A press and release can be drained together, leaving brakePressed false.
+    transient_brake = not ret.brakePressed and any(alt.vl_all.get("Brake_Status", {}).get("Brake", []))
+    rising = self._off_samples >= 2 and self.lkas_button == 1 and not transient_brake
     self._off_samples = min(2, self._off_samples + 1) if stable and len(samples) == 1 and self.lkas_button == 0 else 0
     if falling:
       return False
@@ -61,7 +63,7 @@ class MadsCarState(MadsCarStateBase):
     if self.CP.flags & SubaruFlags.PREGLOBAL:
       return
 
-    if self.CP.carFingerprint == CAR.SUBARU_OUTBACK and self.CP.flags & SubaruFlags.HAS_CRUISE_BUTTONS:
+    if uses_directional_lkas(self.CP):
       edge = self._outback_edge(ret, can_parsers[Bus.cam], can_parsers[Bus.alt])
     else:
       self.prev_lkas_button = self.lkas_button

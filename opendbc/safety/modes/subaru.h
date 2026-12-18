@@ -202,11 +202,12 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     bool steer_req = GET_BIT(msg, 29U);
 
     const TorqueSteeringLimits limits = safety_setup.subaru_gen2 ? SUBARU_GEN2_STEERING_LIMITS : SUBARU_STEERING_LIMITS;
-    violation = steer_torque_cmd_checks(desired_torque, steer_req, limits);
-    // Stock ACC can remain active after a directional Off. Its permission
-    // alone must not authorize steering while Outback MADS is disabled.
+    // ACC can stay active after Off. Rejected commands must never advance the limiter.
     if (safety_setup.subaru_outback_lkas && safety.m_mads_state.system_enabled && !safety.controls_allowed_lateral) {
-      violation |= (desired_torque != 0) || steer_req;
+      reset_steer_torque_cmd();
+      violation = (desired_torque != 0) || steer_req;
+    } else {
+      violation = steer_torque_cmd_checks(desired_torque, steer_req, limits);
     }
   }
 

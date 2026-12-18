@@ -70,6 +70,15 @@ static bool rt_torque_rate_limit_check(int val, int val_last, const int MAX_RT_D
   return safety_max_limit_check(val, highest_val, lowest_val);
 }
 
+static void reset_steer_torque_cmd(void) {
+  safety.valid_steer_req_count = 0;
+  safety.invalid_steer_req_count = 0;
+  safety.desired_torque_last = 0;
+  safety.rt_torque_last = 0;
+  safety.ts_torque_check_last = safety_ts;
+  safety.ts_steer_req_mismatch_last = safety_ts;
+}
+
 // Safety checks for torque-based steering commands
 static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const TorqueSteeringLimits limits) {
   bool violation = false;
@@ -153,12 +162,7 @@ static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const To
 
   // reset to 0 if either controls is not allowed or there's a violation
   if (violation || !(safety.controls_allowed || safety.controls_allowed_lateral)) {
-    safety.valid_steer_req_count = 0;
-    safety.invalid_steer_req_count = 0;
-    safety.desired_torque_last = 0;
-    safety.rt_torque_last = 0;
-    safety.ts_torque_check_last = ts;
-    safety.ts_steer_req_mismatch_last = ts;
+    reset_steer_torque_cmd();
   }
 
   return violation;

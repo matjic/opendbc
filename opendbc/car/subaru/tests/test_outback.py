@@ -124,6 +124,22 @@ class TestOutback(unittest.TestCase):
     tick(1, [], False)
     self.assertFalse(libsafety.safety_redundancy_fault)
 
+  def test_future_main_cannot_refresh_earlier_ready(self):
+    self.update(*self.main(), self.hud(0))
+    self.update(*self.main(), self.hud(0))
+    batch = [(self.now + 200_000_000, [self.hud(1)]), (self.now + 205_000_000, self.main())]
+    for parser in self.ci.can_parsers.values():
+      parser.update(batch)
+    self.assertFalse(self.ci.CS.update(self.ci.can_parsers)[0].buttonEvents)
+
+  def test_transient_brake(self):
+    self.update(*self.main(), self.hud(0))
+    self.update(*self.main(), self.hud(0))
+    frames = [self.packer.make_can_msg("Brake_Status", CanBus.alt, {"Brake": v}) for v in (1, 0)]
+    cs = self.update(frames[0], self.hud(1), frames[1])
+    self.assertFalse(cs.brakePressed)
+    self.assertFalse(cs.buttonEvents)
+
   def test_no_rise_after_lost_baseline(self):
     for gap in (160_000_000, 300_000_000):
       self.update(*self.main(), self.hud(0))

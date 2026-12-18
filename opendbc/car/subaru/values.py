@@ -215,6 +215,10 @@ class CAR(Platforms):
   )
 
 
+def uses_directional_lkas(CP: "CarParams | None") -> bool:
+  return CP is not None and CP.carFingerprint == CAR.SUBARU_OUTBACK and bool(CP.flags & SubaruFlags.HAS_CRUISE_BUTTONS)
+
+
 def supports_subaru_stop_and_go(CP: "CarParams | None" = None, *, platform: str | None = None) -> bool:
   """Check a detected vehicle or a manually selected platform, including stale selections."""
   if CP is not None:

@@ -7,6 +7,9 @@
 #include "opendbc/safety/can.h"
 #include "opendbc/safety/sunnypilot/mads_declarations.h"
 
+// Panda health reporting can distinguish directional Outback steering from stock ACC.
+#define SAFETY_HAS_SUBARU_OUTBACK_LKAS 1
+
 // from cereal.car.CarParams.SafetyModel
 #define SAFETY_SILENT 0U
 #define SAFETY_HONDA_NIDEC 1U
