@@ -89,6 +89,8 @@ static void subaru_outback_lkas(int hud) {
 
   if (hud == 0) {
     if (safety.subaru_lkas_nonzero) {
+      safety.subaru_off_seen = true;
+      safety.subaru_off_ts = safety_ts;
       // Cancel a queued request as well as a brake pause.
       safety.m_mads_state.controls_requested_lateral = false;
       mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
@@ -149,6 +151,15 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
+    // Only an actual ACC engagement with Main already on can request unified
+    // steering. Give an Off edge priority across adjacent CAN frames.
+    if (safety_setup.subaru_outback_lkas) {
+      const uint16_t SUBARU_PARAM_OUTBACK_UNIFIED = 16U;
+      safety.subaru_off_seen = safety.subaru_off_seen && (safety_get_ts_elapsed(safety_ts, safety.subaru_off_ts) <= 250000U);
+      safety.subaru_unified_eligible = GET_FLAG(safety_setup.current_safety_param, SUBARU_PARAM_OUTBACK_UNIFIED) &&
+                                      safety.acc_main_on && safety.subaru_main_released &&
+                                      (safety_get_ts_elapsed(safety_ts, safety.subaru_switch_ts) <= 150000U) && !safety.subaru_off_seen;
+    }
     safety.acc_main_on = GET_BIT(msg, 40U);
     if (safety_setup.subaru_outback_lkas) {
       safety.subaru_cruise_ts = safety_ts;

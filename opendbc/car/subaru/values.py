@@ -57,6 +57,7 @@ class SubaruSafetyFlags(IntFlag):
   LONG = 2
   PREGLOBAL_REVERSED_DRIVER_TORQUE = 4
   OUTBACK_LKAS = 8
+  OUTBACK_UNIFIED = 16
 
 
 class SubaruFlags(IntFlag):

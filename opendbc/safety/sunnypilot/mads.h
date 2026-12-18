@@ -70,11 +70,14 @@ inline void m_update_binary_state(BinaryStateTracking *state) {
 inline void m_update_control_state(void) {
   bool allowed = true;
 
-  // Directional Outback MADS requires a qualified LKAS press even if stock ACC engages.
-  const bool cruise_rising = (safety.m_mads_state.acc_main.transition == MADS_EDGE_RISING) ||
-                             (safety.m_mads_state.op_controls_allowed.transition == MADS_EDGE_RISING);
-  if ((!safety_setup.subaru_outback_lkas && cruise_rising) ||
-      (safety.m_mads_state.mads_button.transition == MADS_EDGE_RISING)) {
+  const bool acc_rising = safety.m_mads_state.op_controls_allowed.transition == MADS_EDGE_RISING;
+  bool cruise_request = (safety.m_mads_state.acc_main.transition == MADS_EDGE_RISING) || acc_rising;
+  if (safety_setup.subaru_outback_lkas) {
+    // Never queue a unified request on Main, while braking, or while already steering.
+    cruise_request = acc_rising && safety.subaru_unified_eligible && safety.acc_main_on &&
+                     !safety.m_mads_state.braking.current && !safety.controls_allowed_lateral;
+  }
+  if (cruise_request || (safety.m_mads_state.mads_button.transition == MADS_EDGE_RISING)) {
     safety.m_mads_state.controls_requested_lateral = true;
     safety.heartbeat_engaged_mads_mismatches = 0U;
   }
