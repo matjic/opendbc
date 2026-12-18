@@ -22,6 +22,7 @@
   }
 
 #define MSG_SUBARU_Brake_Status          0x13cU
+#define MSG_SUBARU_Cruise_Buttons        0x146U
 #define MSG_SUBARU_CruiseControl         0x240U
 #define MSG_SUBARU_Throttle              0x40U
 #define MSG_SUBARU_Steering_Torque       0x119U
@@ -76,6 +77,41 @@ static uint32_t subaru_compute_checksum(const CANPacket_t *msg) {
   return checksum;
 }
 
+static void subaru_outback_lkas(int hud) {
+  const uint32_t gap = safety_get_ts_elapsed(safety_ts, safety.subaru_lkas_ts);
+  const bool stable = safety.acc_main_on && safety.subaru_main_released &&
+                      (safety_get_ts_elapsed(safety_ts, safety.subaru_switch_ts) <= 150000U) &&
+                      (safety_get_ts_elapsed(safety_ts, safety.subaru_cruise_ts) <= 150000U);
+  if (!stable || (gap == 0U) || (gap > 250000U)) {
+    safety.subaru_lkas_off_samples = 0U;
+  }
+  safety.subaru_lkas_ts = safety_ts;
+
+  if (hud == 0) {
+    if (safety.subaru_lkas_nonzero) {
+      // Cancel a queued request as well as a brake pause.
+      safety.m_mads_state.controls_requested_lateral = false;
+      mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
+    }
+    safety.subaru_lkas_nonzero = false;
+    safety.mads_button_press = MADS_BUTTON_NOT_PRESSED;
+    if (stable && (safety.subaru_lkas_off_samples < 2U)) {
+      safety.subaru_lkas_off_samples++;
+    }
+  } else {
+    const bool brake_blocks = safety.brake_pressed && (safety.m_mads_state.pause_lateral_on_brake ||
+                                                      safety.m_mads_state.disengage_lateral_on_brake);
+    if ((hud == 1) && (safety.subaru_lkas_off_samples == 2U) && !brake_blocks) {
+      safety.mads_button_press = MADS_BUTTON_PRESSED;
+    }
+    safety.subaru_lkas_off_samples = 0U;
+    // Reserved is not an enable and must not mask a later Off.
+    if (hud != 3) {
+      safety.subaru_lkas_nonzero = true;
+    }
+  }
+}
+
 static void subaru_rx_hook(const CANPacket_t *msg) {
   const unsigned int alt_main_bus = safety_setup.subaru_gen2 ? SUBARU_ALT_BUS : SUBARU_MAIN_BUS;
 
@@ -87,14 +123,26 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, MSG_SUBARU_ES_LKAS_State, SUBARU_CAM_BUS)) {
     int lkas_hud = (msg->data[2] & 0x0CU) >> 2U;
     // Match the host's Off -> Ready edge. Active and unclassified states cannot initiate a press.
-    if ((lkas_hud == 1) && !safety.subaru_lkas_nonzero) {
+    if (safety_setup.subaru_outback_lkas) {
+      subaru_outback_lkas(lkas_hud);
+    } else if ((lkas_hud == 1) && !safety.subaru_lkas_nonzero) {
       safety.mads_button_press = MADS_BUTTON_PRESSED;
     } else if ((lkas_hud == 0) || (lkas_hud == 3)) {
       safety.mads_button_press = MADS_BUTTON_NOT_PRESSED;
     } else {
       // Hold the previous button state through Ready/Active transitions.
     }
-    safety.subaru_lkas_nonzero = lkas_hud != 0;
+    if (!safety_setup.subaru_outback_lkas) {
+      safety.subaru_lkas_nonzero = lkas_hud != 0;
+    }
+  }
+
+  if (safety_setup.subaru_outback_lkas && msg_matches(msg, MSG_SUBARU_Cruise_Buttons, SUBARU_ALT_BUS)) {
+    safety.subaru_switch_ts = safety_ts;
+    safety.subaru_main_released = !GET_BIT(msg, 42U);
+    if (!safety.subaru_main_released) {
+      safety.subaru_lkas_off_samples = 0U;
+    }
   }
 
   // enter controls on rising edge of ACC, exit controls on ACC off
@@ -102,6 +150,13 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
     safety.acc_main_on = GET_BIT(msg, 40U);
+    if (safety_setup.subaru_outback_lkas) {
+      safety.subaru_cruise_ts = safety_ts;
+      if (!safety.acc_main_on) {
+        safety.subaru_lkas_off_samples = 0U;
+        safety.m_mads_state.controls_requested_lateral = false;
+      }
+    }
   }
 
   // update vehicle moving with any non-zero wheel speed
@@ -148,6 +203,11 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
 
     const TorqueSteeringLimits limits = safety_setup.subaru_gen2 ? SUBARU_GEN2_STEERING_LIMITS : SUBARU_STEERING_LIMITS;
     violation = steer_torque_cmd_checks(desired_torque, steer_req, limits);
+    // Stock ACC can remain active after a directional Off. Its permission
+    // alone must not authorize steering while Outback MADS is disabled.
+    if (safety_setup.subaru_outback_lkas && safety.m_mads_state.system_enabled && !safety.controls_allowed_lateral) {
+      violation |= (desired_torque != 0) || steer_req;
+    }
   }
 
   // check es_distance cruise_throttle limits
@@ -186,16 +246,24 @@ static safety_config subaru_init(uint16_t param) {
   };
 
   const uint16_t SUBARU_PARAM_GEN2 = 1;
+  const uint16_t SUBARU_PARAM_OUTBACK_LKAS = 8;
 
   safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
 
+  safety_setup.subaru_outback_lkas = safety_setup.subaru_gen2 && GET_FLAG(param, SUBARU_PARAM_OUTBACK_LKAS);
   subaru_common_init();
 
   // TODO: re-enable once more work is done on the limits
   // revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
 
   safety_config ret;
-  if (safety_setup.subaru_gen2) {
+  if (safety_setup.subaru_outback_lkas) {
+    static const RxCheck outback_rx_checks[] = {
+      SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)
+      {.msg = {{MSG_SUBARU_Cruise_Buttons, SUBARU_ALT_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    };
+    ret = BUILD_SAFETY_CFG(outback_rx_checks, SUBARU_GEN2_TX_MSGS);
+  } else if (safety_setup.subaru_gen2) {
     static const RxCheck subaru_gen2_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)
     };

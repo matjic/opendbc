@@ -22,6 +22,7 @@ class MadsCarState(MadsCarStateBase):
     super().__init__(CP, CP_SP)
     self.lkas_pressed = False
     self._hud_ns = 0
+    self._hud_on = False
     self._off_samples = 0
 
   def _outback_edge(self, ret: structs.CarState, cam: CANParser, alt: CANParser) -> bool | None:
@@ -34,14 +35,15 @@ class MadsCarState(MadsCarStateBase):
       return None
     now = cam.ts_nanos["ES_LKAS_State"]["LKAS_Dash_State"]
     continuous = self._hud_ns > 0 and 0 < now - self._hud_ns <= HUD_GAP_NS
-    was_on = self._hud_ns > 0 and self.lkas_button in (1, 2)
     self._hud_ns = now
     self.prev_lkas_button, self.lkas_button = self.lkas_button, int(samples[-1])
     # A falling edge takes priority, including when the batch ends back in Ready.
     falling = False
     for value in samples:
-      falling |= was_on and value == 0
-      was_on = value in (1, 2)
+      # Reserved samples invalidate a rise but cannot erase a pending disable.
+      if value in (0, 1, 2):
+        falling |= self._hud_on and value == 0
+        self._hud_on = value != 0
 
     switch_ns = alt.ts_nanos["Cruise_Buttons"]["Main"]
     cruise_ns = alt.ts_nanos["CruiseControl"]["Cruise_On"]

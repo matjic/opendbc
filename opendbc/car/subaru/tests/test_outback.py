@@ -3,7 +3,7 @@ import unittest
 from opendbc.can import CANPacker
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.subaru.interface import CarInterface
-from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags, SubaruSafetyFlags
 
 Button = structs.CarState.ButtonEvent.Type
 
@@ -17,6 +17,7 @@ class TestOutback(unittest.TestCase):
     sp = CarInterface.get_params_sp(cp, model, fp, [], False, False, False)
     self.assertFalse(sp.intelligentCruiseButtonManagementAvailable)
     self.assertTrue(sp.pcmCruiseSpeed)
+    self.assertEqual(cp.safetyConfigs[0].safetyParam, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS)
     self.ci = CarInterface(cp, sp)
     self.packer = CANPacker(DBC[model][Bus.pt])
     self.ci.CS.update(self.ci.can_parsers)
@@ -34,6 +35,7 @@ class TestOutback(unittest.TestCase):
   def test_optional_buttons(self):
     cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
     self.assertFalse(cp.flags & SubaruFlags.HAS_CRUISE_BUTTONS)
+    self.assertFalse(cp.safetyConfigs[0].safetyParam & SubaruSafetyFlags.OUTBACK_LKAS)
     for name, button in (("Main", Button.mainCruise), ("Set", Button.setCruise), ("Resume", Button.resumeCruise)):
       for pressed, count in ((True, 1), (True, 0), (False, 1), (False, 0)):
         cs = self.update(self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {name: int(pressed)}))
@@ -71,6 +73,56 @@ class TestOutback(unittest.TestCase):
     self.assertEqual(edges(*self.main(), self.hud(1)), [])
     self.assertEqual(edges(self.hud(0), self.hud(1)), [False])
     self.assertEqual(edges(self.hud(2), self.hud(1)), [])
+
+  def test_reserved_does_not_mask_off(self):
+    for batched in (False, True):
+      self.update(*self.main(), self.hud(1))
+      if batched:
+        cs = self.update(self.hud(3), self.hud(0))
+      else:
+        self.update(self.hud(3))
+        cs = self.update(self.hud(0))
+      self.assertEqual([e.pressed for e in cs.buttonEvents if e.type == Button.lkas], [False])
+
+  def test_panda_and_decoder(self):
+    from opendbc.safety.tests.libsafety.libsafety_py import libsafety, make_CANPacket
+
+    config = self.ci.CP.safetyConfigs[0]
+    libsafety.set_current_safety_param_sp(0)
+    libsafety.set_safety_hooks(config.safetyModel.raw, config.safetyParam)
+    libsafety.init_tests()
+    libsafety.set_mads_params(True, False, True)
+
+    def tick(hud, expected, allowed, main=True, held=False, brake=False, gap=100):
+      self.now += (gap - 10) * 1_000_000
+      frames = [*self.main(held)] if main else []
+      frames.extend((self.packer.make_can_msg("Brake_Status", CanBus.alt, {"Brake": int(brake)}), self.hud(hud)))
+      cs = self.update(*frames)
+      libsafety.set_timer(self.now // 1000)
+      for address, data, bus in frames:
+        self.assertTrue(libsafety.safety_rx_hook(make_CANPacket(address, bus, data)))
+      self.assertEqual([e.pressed for e in cs.buttonEvents if e.type == Button.lkas], expected)
+      self.assertEqual(libsafety.get_controls_allowed_lateral(), allowed)
+
+    tick(1, [], False)  # Main and initial Ready
+    tick(0, [False], False)
+    tick(1, [], False)  # bounce
+    for invalid in ({"held": True}, {"main": False, "gap": 160}, {"gap": 300}):
+      tick(0, [False], False)
+      tick(0, [], False)
+      tick(1, [], False, **invalid)
+    tick(0, [False], False)
+    tick(0, [], False)
+    tick(1, [True], True)
+    tick(3, [], True)
+    tick(0, [False], False, brake=True)
+    tick(0, [], False)
+    tick(1, [True], True)
+    tick(0, [False], False)
+    tick(0, [], False)
+    tick(1, [True], False, brake=True)  # raw edge only, no queued rearm
+    tick(1, [], False)
+    self.assertFalse(libsafety.safety_redundancy_fault)
 
   def test_no_rise_after_lost_baseline(self):
     for gap in (160_000_000, 300_000_000):

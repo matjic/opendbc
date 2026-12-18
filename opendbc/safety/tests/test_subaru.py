@@ -158,5 +158,20 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
   SAFETY_PARAM = SubaruSafetyFlags.GEN2
 
   TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS)
+
+  def test_outback_off_blocks_torque_with_acc(self):
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM | SubaruSafetyFlags.OUTBACK_LKAS)
+    self.safety.set_mads_params(True, False, False)
+    self.assertTrue(self._rx(self.packer.make_can_msg_safety("CruiseControl", SUBARU_ALT_BUS, {"Cruise_On": 1, "Cruise_Activated": 1})))
+    self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=2)))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertTrue(self._rx(self._lkas_button_msg(lkas_hud=0)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self._tx(self._torque_cmd_msg(1, True)))
+    self.assertFalse(self._tx(self._torque_cmd_msg(0, True)))
+    self.assertTrue(self._tx(self._torque_cmd_msg(0, False)))
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -71,7 +71,7 @@ inline void m_update_control_state(void) {
   bool allowed = true;
 
   // Initial control requests from button or ACC transitions
-  if ((safety.m_mads_state.acc_main.transition == MADS_EDGE_RISING) ||
+  if ((!safety_setup.subaru_outback_lkas && (safety.m_mads_state.acc_main.transition == MADS_EDGE_RISING)) ||
       (safety.m_mads_state.mads_button.transition == MADS_EDGE_RISING) ||
       (safety.m_mads_state.op_controls_allowed.transition == MADS_EDGE_RISING)) {
     safety.m_mads_state.controls_requested_lateral = true;

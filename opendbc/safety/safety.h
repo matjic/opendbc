@@ -395,6 +395,7 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   mads_set_system_state(mads_enabled, mads_disengage_lateral_on_brake, mads_pause_lateral_on_brake);
 
   safety_setup.enable_gas_interceptor = false;
+  safety_setup.subaru_outback_lkas = false;
 
   safety_config cfg = {0};
 

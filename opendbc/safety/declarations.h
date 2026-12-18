@@ -340,6 +340,11 @@ typedef struct {
   uint32_t hyundai_acc_main_on_mismatches;
 
   bool subaru_lkas_nonzero;
+  bool subaru_main_released;
+  uint8_t subaru_lkas_off_samples;
+  uint32_t subaru_lkas_ts;
+  uint32_t subaru_switch_ts;
+  uint32_t subaru_cruise_ts;
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
@@ -400,6 +405,7 @@ typedef struct {
   bool nissan_alt_eps;
 
   bool subaru_gen2;
+  bool subaru_outback_lkas;
   bool subaru_pg_reversed_driver_torque;
 
   bool tesla_longitudinal;
