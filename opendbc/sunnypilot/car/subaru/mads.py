@@ -64,7 +64,11 @@ class MadsCarState(MadsCarStateBase):
       return
 
     if uses_directional_lkas(self.CP):
-      edge = self._outback_edge(ret, can_parsers[Bus.cam], can_parsers[Bus.alt])
+      alt = can_parsers[Bus.alt]
+      edge = self._outback_edge(ret, can_parsers[Bus.cam], alt)
+      # Compare with the cruise sample, including ticks with no new camera data.
+      cruise_ns = alt.ts_nanos["CruiseControl"]["Cruise_On"]
+      ret.outbackLkasReady = self.lkas_button in (1, 2) and min(cruise_ns, self._hud_ns) > 0 and abs(cruise_ns - self._hud_ns) <= HUD_GAP_NS
     else:
       self.prev_lkas_button = self.lkas_button
       self.lkas_button = int(can_parsers[Bus.cam].vl["ES_LKAS_State"]["LKAS_Dash_State"])

@@ -194,32 +194,52 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
         self.assertFalse(self.safety.get_controls_allowed_lateral())
         self.assertFalse(self._tx(self._torque_cmd_msg(1, True)))
 
+  def test_outback_unified_requires_current_display(self):
+    for hud, gap, allowed in ((None, 100_000, False), (0, 100_000, False), (1, 250_000, True),
+                              (2, 100_000, True), (1, 250_001, False)):
+      with self.subTest(hud=hud, gap=gap):
+        self._outback_init(unified=True)
+        self._outback_sample(hud)
+        self._outback_sample(acc=True, dt=gap)
+        self.assertEqual(self.safety.get_controls_allowed_lateral(), allowed)
+        self.assertEqual(self._tx(self._torque_cmd_msg(35)), allowed)
+
   def test_outback_unified(self):
     self._outback_init(unified=True)
-    self._outback_sample(0)
+    self._outback_sample(1)
     self.assertFalse(self.safety.get_controls_allowed_lateral())
-    self._outback_sample(0, acc=True)
+    self._outback_sample(1, acc=True)
     self.assertTrue(self.safety.get_controls_allowed_lateral())
     self.assertTrue(self._tx(self._torque_cmd_msg(35)))
-    self._outback_sample(1, acc=True)
     self._outback_sample(0, acc=True)
     self.assertTrue(self.safety.get_controls_allowed())
     self.assertFalse(self.safety.get_controls_allowed_lateral())
     self.assertFalse(self._tx(self._torque_cmd_msg(35)))
     self._outback_sample(0, acc=True, dt=300_000)
     self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._outback_sample(2)
+    self._outback_sample(2, acc=True)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self._outback_sample(2)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_outback_unified_off_then_manual_ready(self):
+    self._outback_init(unified=True)
     self._outback_sample(0)
     self._outback_sample(0, acc=True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._outback_sample(1, acc=True)
     self.assertTrue(self.safety.get_controls_allowed_lateral())
-    self._outback_sample(0)
-    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self._outback_sample(0, acc=True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_outback_unified_off_priority(self):
     for delay in (0, 250_000, 250_001):
       self._outback_init(unified=True)
       self._outback_sample(1)
       self._outback_sample(0)
-      self._outback_sample(acc=True, dt=delay)
+      self._outback_sample(1, dt=delay)
+      self._outback_sample(acc=True, dt=0)
       self.assertEqual(self.safety.get_controls_allowed_lateral(), delay > 250_000)
     self._outback_init(unified=True)
     self._outback_sample(1)
@@ -229,15 +249,21 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
   def test_outback_unified_blockers(self):
     for change in ({"held": True}, {"held": None, "dt": 150_001}, {"main": False}):
       self._outback_init(unified=True)
-      self._outback_sample()
+      self._outback_sample(1)
       self._outback_sample(acc=True, **change)
       self.assertFalse(self.safety.get_controls_allowed_lateral())
     self._outback_init(unified=True)
+    self._outback_sample(1, main=False)
+    self._outback_sample(acc=True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._outback_init(unified=True)
+    self._outback_sample(1)
+    self._outback_sample(3)
     self._outback_sample(acc=True)
     self.assertFalse(self.safety.get_controls_allowed_lateral())
     for pause in (True, False):
       self._outback_init(unified=True, pause=pause)
-      self._outback_sample()
+      self._outback_sample(1)
       self.assertTrue(self._rx(self._user_brake_msg(True)))
       self._outback_sample(acc=True)
       self.assertFalse(self.safety.get_controls_allowed_lateral())

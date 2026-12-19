@@ -343,6 +343,7 @@ typedef struct {
   uint32_t hyundai_acc_main_on_mismatches;
 
   bool subaru_lkas_nonzero;
+  bool subaru_lkas_ready;
   bool subaru_unified_eligible;
   bool subaru_off_seen;
   uint32_t subaru_off_ts;

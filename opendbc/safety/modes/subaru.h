@@ -86,6 +86,8 @@ static void subaru_outback_lkas(int hud) {
     safety.subaru_lkas_off_samples = 0U;
   }
   safety.subaru_lkas_ts = safety_ts;
+  // A reserved state must block unified engagement without losing a pending Off.
+  safety.subaru_lkas_ready = (hud == 1) || (hud == 2);
 
   if (hud == 0) {
     if (safety.subaru_lkas_nonzero) {
@@ -157,6 +159,7 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
       const uint16_t SUBARU_PARAM_OUTBACK_UNIFIED = 16U;
       safety.subaru_off_seen = safety.subaru_off_seen && (safety_get_ts_elapsed(safety_ts, safety.subaru_off_ts) <= 250000U);
       safety.subaru_unified_eligible = GET_FLAG(safety_setup.current_safety_param, SUBARU_PARAM_OUTBACK_UNIFIED) &&
+                                      safety.subaru_lkas_ready && (safety_get_ts_elapsed(safety_ts, safety.subaru_lkas_ts) <= 250000U) &&
                                       safety.acc_main_on && safety.subaru_main_released &&
                                       (safety_get_ts_elapsed(safety_ts, safety.subaru_switch_ts) <= 150000U) && !safety.subaru_off_seen;
     }

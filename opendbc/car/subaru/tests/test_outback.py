@@ -49,6 +49,14 @@ class TestOutback(unittest.TestCase):
     return (self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Main": held}),
             self.packer.make_can_msg("CruiseControl", CanBus.alt, {"Cruise_On": available}))
 
+  def test_unified_display_freshness(self):
+    self.assertFalse(self.update(*self.main()).outbackLkasReady)
+    for hud in (0, 1, 2, 3, 1):
+      self.assertEqual(self.update(*self.main(), self.hud(hud)).outbackLkasReady, hud in (1, 2))
+    self.now += 240_000_000
+    self.assertTrue(self.update(*self.main()).outbackLkasReady)
+    self.assertFalse(self.update(*self.main()).outbackLkasReady)
+
   def test_tap_and_lkas_in_one_tick(self):
     self.update(*self.main(), self.hud(0))
     self.update(*self.main(), self.hud(0))

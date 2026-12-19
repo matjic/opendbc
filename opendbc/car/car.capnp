@@ -195,6 +195,7 @@ struct CarState {
   invalidLkasSetting @55 :Bool;    # stock LKAS is incorrectly configured (i.e. on or off)
   stockAeb @30 :Bool;
   stockLkas @59 :Bool;
+  outbackLkasReady @62 :Bool;  # Fresh EyeSight Ready or Active state for unified engagement
   stockFcw @31 :Bool;
   espDisabled @32 :Bool;
   accFaulted @42 :Bool;
