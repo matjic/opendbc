@@ -43,6 +43,9 @@ class TestSubaruPreglobalSafety(common.CarSafetyTest, common.DriverTorqueSteerin
     values = {"Throttle_Pedal": gas}
     return self.packer.make_can_msg_safety("Throttle", 0, values)
 
+  def _acc_state_msg(self, main_on):
+    return self.packer.make_can_msg_safety("CruiseControl", 0, {"Cruise_On": main_on})
+
   def _pcm_status_msg(self, enable):
     values = {"Cruise_Activated": enable}
     return self.packer.make_can_msg_safety("CruiseControl", 0, values)

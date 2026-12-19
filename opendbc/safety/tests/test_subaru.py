@@ -69,6 +69,9 @@ class TestSubaruSafetyBase(common.CarSafetyTest):
     values = {"Throttle_Pedal": gas}
     return self.packer.make_can_msg_safety("Throttle", 0, values)
 
+  def _acc_state_msg(self, main_on):
+    return self.packer.make_can_msg_safety("CruiseControl", self.ALT_MAIN_BUS, {"Cruise_On": main_on})
+
   def _pcm_status_msg(self, enable):
     values = {"Cruise_Activated": enable}
     return self.packer.make_can_msg_safety("CruiseControl", self.ALT_MAIN_BUS, values)
@@ -182,6 +185,22 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
     for hud in (0, 0, 1):
       self._outback_sample(hud, acc=acc)
       self.assertEqual(self.safety.get_controls_allowed_lateral(), hud == 1)
+
+  def test_outback_main_alone_never_engages_and_off_disengages(self):
+    for unified in (False, True):
+      with self.subTest(unified=unified):
+        self._outback_init(unified=unified)
+        self.assertTrue(self._rx(self._acc_state_msg(True)))
+        self.assertTrue(self.safety.get_acc_main_on())
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self._outback_enable()
+        self.assertTrue(self._rx(self._acc_state_msg(False)))
+        self.assertFalse(self.safety.get_acc_main_on())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._tx(self._torque_cmd_msg(35)))
+        self.assertTrue(self._rx(self._acc_state_msg(True)))
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
 
   def test_outback_acc_does_not_enable_lateral(self):
     for hud in (None, 0, 1, 2, 3):
