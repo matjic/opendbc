@@ -344,6 +344,7 @@ typedef struct {
 
   bool subaru_lkas_nonzero;
   bool subaru_lkas_ready;
+  bool subaru_lkas_rx_fault;
   bool subaru_unified_eligible;
   bool subaru_off_seen;
   uint32_t subaru_off_ts;

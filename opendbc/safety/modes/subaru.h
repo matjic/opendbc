@@ -77,6 +77,19 @@ static uint32_t subaru_compute_checksum(const CANPacket_t *msg) {
   return checksum;
 }
 
+static void subaru_outback_rx_fault(void) {
+  // Discard requests even if lateral was already paused. Do not carry a
+  // partial Off -> Ready sequence or a unified enable across an RX fault.
+  safety.subaru_lkas_rx_fault = true;
+  safety.subaru_lkas_off_samples = 0U;
+  safety.subaru_lkas_ready = false;
+  safety.subaru_main_released = false;
+  safety.subaru_unified_eligible = false;
+  safety.mads_button_press = MADS_BUTTON_NOT_PRESSED;
+  safety.m_mads_state.controls_requested_lateral = false;
+  mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
+}
+
 static void subaru_outback_lkas(int hud) {
   const uint32_t gap = safety_get_ts_elapsed(safety_ts, safety.subaru_lkas_ts);
   const bool stable = safety.acc_main_on && safety.subaru_main_released &&

@@ -196,6 +196,12 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   // Handles gas, brake, and regen paddle
   generic_rx_checks();
 
+  // Standard controls and Outback MADS have independent permissions. Block
+  // new requests until a healthy tick, without changing the health packet.
+  if (safety_setup.subaru_outback_lkas && safety.m_mads_state.system_enabled && (!valid || safety.subaru_lkas_rx_fault)) {
+    subaru_outback_rx_fault();
+  }
+
   const bool lateral_was_allowed = safety.controls_allowed_lateral;
   mads_state_update(safety.vehicle_moving, safety.acc_main_on, safety.controls_allowed, safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
   // There may have been no steering frames during a disable or brake pause.
@@ -302,6 +308,13 @@ static void tick_copy(void) {
   }
 
   safety.safety_rx_checks_invalid = rx_checks_invalid;
+  if (safety_setup.subaru_outback_lkas && safety.m_mads_state.system_enabled) {
+    if (rx_checks_invalid) {
+      subaru_outback_rx_fault();
+    } else {
+      safety.subaru_lkas_rx_fault = false;
+    }
+  }
 }
 
 static void heartbeat_check_copy(void) {

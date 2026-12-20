@@ -186,6 +186,106 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
       self._outback_sample(hud, acc=acc)
       self.assertEqual(self.safety.get_controls_allowed_lateral(), hud == 1)
 
+  def _outback_bad_checksum(self, msg):
+    msg.data[0] ^= 1
+    self.assertFalse(self._rx(msg))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_outback_invalid_rx_disengages_immediately(self):
+    self._outback_init()
+    for _, m, build in self._rx_check_builders():
+      for unified in (False, True):
+        with self.subTest(addr=hex(m.addr), unified=unified):
+          self._outback_init(unified=unified)
+          self._outback_enable(acc=True)
+          self.assertTrue(self.safety.get_controls_allowed())
+          self._outback_bad_checksum(build())
+          self.assertFalse(self._tx(self._torque_cmd_msg(1, True)))
+          self.assertFalse(self._tx(self._torque_cmd_msg(0, True)))
+          self.assertTrue(self._tx(self._torque_cmd_msg(0, False)))
+          self.assertTrue(self._rx(build()))
+          self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_outback_invalid_counter(self):
+    self._outback_init()
+    self._outback_enable()
+    # A first counter need not start at zero. Establish a good sequence first.
+    self.assertTrue(self._rx(self._speed_msg(10)))
+    msg = self._speed_msg(10)
+    for _ in range(common.MAX_WRONG_COUNTERS):
+      self.assertTrue(self._rx(msg))
+      self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self._rx(msg))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_outback_rx_fault_recovery(self):
+    self._outback_init(unified=True)
+    self._outback_enable()
+    self.safety.set_unseen_rx_checks_valid()
+    self._outback_bad_checksum(self._speed_msg(10))
+    self.safety.safety_tick()
+    for hud in (0, 0, 1):
+      self._outback_sample(hud)
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertTrue(self._rx(self._speed_msg(10)))
+    self._outback_sample(1, acc=True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.safety_config_valid())
+    self._outback_sample(1, acc=True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._outback_enable(acc=True)
+
+  def test_outback_rx_fault_discards_engagement_history(self):
+    for unified in (False, True):
+      with self.subTest(unified=unified):
+        self._outback_init(unified=unified)
+        self._outback_sample(1 if unified else 0)
+        self._outback_sample(1 if unified else 0)
+        self.safety.set_unseen_rx_checks_valid()
+        self._outback_bad_checksum(self._speed_msg(10))
+        self.assertTrue(self._rx(self._speed_msg(10)))
+        self.safety.safety_tick()
+        self.assertTrue(self.safety.safety_config_valid())
+        # Neither a cached Ready nor a pre-fault pair of Off samples qualifies.
+        self._outback_sample(1, acc=unified)
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        if unified:
+          self._outback_sample(1, acc=False)
+          self._outback_sample(1, acc=True)
+          self.assertTrue(self.safety.get_controls_allowed_lateral())
+        else:
+          self._outback_enable()
+
+  def test_outback_lag_blocks_reentry_until_healthy_tick(self):
+    self._outback_init()
+    self._outback_enable()
+    self.safety.set_rx_checks_received(0, 1_100_000)
+    self.safety.safety_tick()
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    for hud in (0, 0, 1):
+      self._outback_sample(hud)
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.safety.set_rx_checks_received(-1, 0)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.safety_config_valid())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._outback_enable()
+
+  def test_outback_rx_fault_cancels_brake_pause(self):
+    self._outback_init(pause=True)
+    self._outback_enable()
+    self.assertTrue(self._rx(self._user_brake_msg(True)))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._outback_bad_checksum(self._speed_msg(10))
+    self.assertTrue(self._rx(self._speed_msg(10)))
+    self.safety.set_unseen_rx_checks_valid()
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.safety_config_valid())
+    self.assertTrue(self._rx(self._user_brake_msg(False)))
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
   def test_outback_main_alone_never_engages_and_off_disengages(self):
     for unified in (False, True):
       with self.subTest(unified=unified):
