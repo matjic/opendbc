@@ -121,7 +121,10 @@ class CarInterface(CarInterfaceBase):
     if CP.flags & SubaruFlags.DISABLE_EYESIGHT:
       if communication_control is None:
         communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
-      disable_ecu(can_recv, can_send, bus=2, addr=GLOBAL_ES_ADDR, com_cont_req=communication_control)
+      # card sets ControlsReady after init returns. Stop on a known failure.
+      # A successful request still does not verify the camera's communication state.
+      if not disable_ecu(can_recv, can_send, bus=2, addr=GLOBAL_ES_ADDR, com_cont_req=communication_control):
+        raise RuntimeError("EyeSight communication control request failed")
 
   @staticmethod
   def deinit(CP, can_recv, can_send):

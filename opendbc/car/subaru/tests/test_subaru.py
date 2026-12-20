@@ -39,11 +39,43 @@ class TestSubaruInterface(unittest.TestCase):
     assert not supports_subaru_stop_and_go(platform="SUBARU_UNKNOWN")
     assert not supports_subaru_stop_and_go(platform=None)
 
+  def test_gen2_wheelbases(self):
+    for model, wheelbase in ((CAR.SUBARU_OUTBACK, 2.745), (CAR.SUBARU_LEGACY, 2.750), (CAR.SUBARU_OUTBACK_2023, 2.67)):
+      with self.subTest(model=model):
+        cp = CarInterface.get_non_essential_params(model)
+        self.assertAlmostEqual(cp.wheelbase, wheelbase, places=5)
+        self.assertAlmostEqual(cp.centerToFront, wheelbase * model.config.specs.centerToFrontRatio, places=5)
+
+  def test_stock_eyesight_untouched(self):
+    cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
+    with patch("opendbc.car.subaru.interface.disable_ecu") as disable:
+      CarInterface.init(cp, None, None, None)
+      CarInterface.deinit(cp, None, None)
+      disable.assert_not_called()
+
+  def test_eyesight_communication_failure(self):
+    cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
+    cp.flags |= SubaruFlags.DISABLE_EYESIGHT.value
+    with patch("opendbc.car.subaru.interface.disable_ecu", return_value=False):
+      with self.assertRaisesRegex(RuntimeError, "EyeSight"):
+        CarInterface.init(cp, None, None, None)
+      with self.assertRaisesRegex(RuntimeError, "EyeSight"):
+        CarInterface.deinit(cp, None, None)
+
+  def test_init_eyesight(self):
+    cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
+    cp.flags |= SubaruFlags.DISABLE_EYESIGHT.value
+    recv, send = object(), object()
+    with patch("opendbc.car.subaru.interface.disable_ecu", return_value=True) as disable:
+      CarInterface.init(cp, None, recv, send)
+      expected = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX, uds.MESSAGE_TYPE.NORMAL])
+      disable.assert_called_once_with(recv, send, bus=2, addr=GLOBAL_ES_ADDR, com_cont_req=expected)
+
   def test_deinit_eyesight(self):
     cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
     cp.flags |= SubaruFlags.DISABLE_EYESIGHT.value
     recv, send = object(), object()
-    with patch("opendbc.car.subaru.interface.disable_ecu") as disable:
+    with patch("opendbc.car.subaru.interface.disable_ecu", return_value=True) as disable:
       CarInterface.deinit(cp, recv, send)
       expected = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, uds.CONTROL_TYPE.ENABLE_RX_ENABLE_TX, uds.MESSAGE_TYPE.NORMAL])
       disable.assert_called_once_with(recv, send, bus=2, addr=GLOBAL_ES_ADDR, com_cont_req=expected)

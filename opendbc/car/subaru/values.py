@@ -134,11 +134,11 @@ class CAR(Platforms):
   )
   SUBARU_OUTBACK = SubaruGen2PlatformConfig(
     [SubaruCarDocs("Subaru Outback 2020-22", "All", car_parts=CarParts.common([CarHarness.subaru_b]))],
-    CarSpecs(wheelbase=2.67, steerRatio=17),
+    CarSpecs(wheelbase=2.745, steerRatio=17),
   )
   SUBARU_LEGACY = SubaruGen2PlatformConfig(
     [SubaruCarDocs("Subaru Legacy 2020-22", "All", car_parts=CarParts.common([CarHarness.subaru_b]))],
-    SUBARU_OUTBACK.specs,
+    SUBARU_OUTBACK.specs.override(wheelbase=2.750),
   )
   SUBARU_IMPREZA = SubaruPlatformConfig(
     [
@@ -206,7 +206,7 @@ class CAR(Platforms):
   )
   SUBARU_OUTBACK_2023 = SubaruGen2PlatformConfig(
     [SubaruCarDocs("Subaru Outback 2023", "All", car_parts=CarParts.common([CarHarness.subaru_d]))],
-    SUBARU_OUTBACK.specs,
+    CarSpecs(wheelbase=2.67, steerRatio=17),  # Preserve existing geometry pending 2023 verification.
     flags=SubaruFlags.LKAS_ANGLE,
   )
   SUBARU_ASCENT_2023 = SubaruGen2PlatformConfig(
