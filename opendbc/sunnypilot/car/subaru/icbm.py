@@ -1,5 +1,6 @@
 """Offline Outback ICBM policy and the direct swipe CAN sender."""
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Literal
 
@@ -106,6 +107,51 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
     self.last_assertion_ns: int | None = None
     self.host_sequence = 0
     self.pending_cleanup: tuple[int, CanData] | None = None
+    # Diagnostic state never gates a transmission or clears pending_cleanup.
+    self.swipe_request_id = 0
+    self.swipe_echoes: deque[tuple[int, str, int, CanData]] = deque(maxlen=32)
+    self.cleanup_wait_reason = ""
+
+  def _trace(self, stage: str, **fields) -> None:
+    log = carlog.warning if stage in ("cleanup_rejected", "panda_rejected", "timeout") else carlog.info
+    log({"event": "outback_swipe", "request_id": self.swipe_request_id, "stage": stage, **fields})
+
+  def _trace_frame(self, stage: str, can_ns: int, msg: CanData) -> None:
+    _, data, bus = msg
+    self._trace(stage, can_ns=can_ns, bus=bus, payload=data.hex(), counter=data[1] & 15)
+    if can_ns > 0:
+      self.swipe_echoes.append((self.swipe_request_id, stage, can_ns, msg))
+    else:
+      self._trace("unknown_clock", frame=stage)
+
+  def _observe_echoes(self, packets: list[tuple[int, list[CanData]]]) -> None:
+    for ts, frames in packets:
+      for pending in self.swipe_echoes.copy():
+        request_id, stage, sent_ns, (address, payload, bus) = pending
+        if ts <= sent_ns:
+          continue
+        result = None
+        if ts - sent_ns > SWIPE_FEEDBACK_FRESH_NS:
+          result = "timeout"
+        else:
+          for addr, data, src in frames:
+            if addr == address and data == payload and src in (bus + 0x80, bus + 0xC0):
+              result = "returned" if src == bus + 0x80 else "panda_rejected"
+              break
+        if result:
+          self._trace(result, request_id=request_id, frame=stage, can_ns=ts, sent_can_ns=sent_ns, counter=payload[1] & 15)
+          self.swipe_echoes.remove(pending)
+      if not self.swipe_echoes:
+        break
+
+  def _discard(self, reason: str) -> None:
+    self._trace("discarded", reason=reason)
+    self.reset_outback_swipe()
+
+  def _defer(self, reason: str) -> None:
+    if self.cleanup_wait_reason != reason:
+      self.cleanup_wait_reason = reason
+      self._trace("deferred", reason=reason)
 
   def _next_counter(self, CS) -> int:
     # A repeated payload can get a new timestamp. Only counter transitions
@@ -116,10 +162,15 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
   def track_cleanup(self, CS, msg: CanData) -> None:
     # Panda returns at TX queue submission. This cannot confirm bus delivery or ECU acceptance.
     if self.frames_left == 1 or self.pending_cleanup is not None:
+      self._trace_frame("cancel" if msg[1][7] & 1 else "release", CS.out.canTimeNs, msg)
       self.pending_cleanup = (CS.out.canTimeNs, msg)
+    elif self.frames_left == 2:
+      self._trace("discarded", reason="host_cancel")
     self.reset_outback_swipe()
 
   def observe_cleanup(self, packets: list[tuple[int, list[CanData]]]) -> None:
+    if self.swipe_echoes:
+      self._observe_echoes(packets)
     if self.pending_cleanup is None:
       return
     sent_ns, (address, payload, bus) = self.pending_cleanup
@@ -134,31 +185,39 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
           # pandad tags rejected and returned frames with distinct bus offsets.
           if src == bus + 0xC0:
             self.pending_cleanup = (0, self.pending_cleanup[1])
-            carlog.warning("outback_swipe_cleanup_rejected")
+            self._trace("cleanup_rejected", can_ns=ts)
             return
           if src == bus + 0x80:
+            self._trace("cleanup_confirmed", can_ns=ts)
             self.pending_cleanup = None
             return
 
   def _cooldown_active(self, now_nanos: int) -> bool:
     return self.last_assertion_ns is not None and now_nanos - self.last_assertion_ns < SWIPE_COOLDOWN_NS
 
-  def _log_cooldown(self, now_nanos: int) -> None:
-    elapsed_ns = 0 if self.last_assertion_ns is None else now_nanos - self.last_assertion_ns
-    remaining_ns = max(0, SWIPE_COOLDOWN_NS - elapsed_ns)
-    carlog.info(f"outback_swipe_reject reasons=cooldown remaining_ms={remaining_ns / 1e6:.1f}")
-
-  def request_outback_swipe(self, direction: int, now_nanos: int | None = None) -> bool:
+  def request_outback_swipe(self, direction: int, now_nanos: int | None = None, *, request_id: int = 0) -> bool:
+    reason = None
     if direction not in (-1, 1):
+      reason = "invalid_direction"
+    elif not outback_swipe_enabled(self.CP):
+      reason = "disabled"
+    elif self.CP.openpilotLongitudinalControl:
+      reason = "longitudinal_control"
+    elif self.CP.flags & SubaruFlags.HYBRID:
+      reason = "hybrid"
+    elif self.frames_left > 0:
+      reason = "busy"
+    elif self.pending_cleanup is not None:
+      reason = "pending_cleanup"
+    elif now_nanos is not None and self._cooldown_active(now_nanos):
+      remaining_ns = SWIPE_COOLDOWN_NS - (now_nanos - (self.last_assertion_ns or 0))
+      self._trace("queue_rejected", request_id=request_id, reason="cooldown", remaining_ms=remaining_ns / 1e6)
       return False
-    if (not outback_swipe_enabled(self.CP) or
-        self.CP.openpilotLongitudinalControl or self.CP.flags & SubaruFlags.HYBRID):
+    if reason:
+      self._trace("queue_rejected", request_id=request_id, reason=reason)
       return False
-    if self.frames_left > 0 or self.pending_cleanup is not None:
-      return False
-    if now_nanos is not None and self._cooldown_active(now_nanos):
-      self._log_cooldown(now_nanos)
-      return False
+    self.swipe_request_id = request_id
+    self.cleanup_wait_reason = ""
     self.direction = direction
     self.frames_left = 2
     self.expires_ns = 0 if now_nanos is None else now_nanos + SWIPE_PULSE_NS
@@ -174,7 +233,7 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
 
   def discard_unapplied_outback_swipe(self) -> None:
     if self.frames_left == 2:
-      self.reset_outback_swipe()
+      self._discard("control_not_ready")
 
   def outback_cancel_counter(self, CS) -> int:
     """Counter for a host standalone CANCEL, coherent with any pending release."""
@@ -192,7 +251,7 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
     state = CS.out
     factory_cancel = CS.es_distance_msg["Cruise_Cancel"]
     if CC.cruiseControl.cancel:
-      self.reset_outback_swipe()
+      self._discard("host_cancel")
       return []
 
     driver_button = (CS.es_distance_msg["Cruise_Set"] or CS.es_distance_msg["Cruise_Resume"] or
@@ -200,35 +259,42 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
     pressed = self.frames_left == 2
     if pressed:
       if factory_cancel or state.outbackSwipeInterrupted or state.gasPressedAny or state.outbackFactoryCancel:
-        self.reset_outback_swipe()
+        self._discard("factory_cancel" if factory_cancel or state.outbackFactoryCancel else
+                      "gas" if state.gasPressedAny else "interrupted")
         return []
       if self.expires_ns == 0:
         self.expires_ns = now_nanos + SWIPE_PULSE_NS
       elif now_nanos > self.expires_ns:
-        self.reset_outback_swipe()
+        self._discard("expired")
         return []
       if self._cooldown_active(now_nanos):
-        self._log_cooldown(now_nanos)
-        self.reset_outback_swipe()
+        self._discard("cooldown")
         return []
       if not swipe_feedback_fresh(state):
-        self.reset_outback_swipe()
+        self._discard("stale_feedback")
         return []
 
       target_kph = state.cruiseState.speedCluster * 3.6
-      if (driver_button or not state.cruiseState.enabled or
-          not state.cruiseState.available or state.cruiseState.nonAdaptive or state.standstill or
-          state.cruiseState.standstill or state.brakeHoldActive or state.parkingBrake or state.brakePressed or
-          state.gasPressed or state.accFaulted or state.buttonEvents or not math.isfinite(state.vEgo) or
-          state.vEgo <= 0 or not math.isfinite(target_kph) or not 0 < target_kph < 255):
-        self.reset_outback_swipe()
-        return []
+      blockers = (
+        (driver_button, "driver_button"), (not state.cruiseState.enabled, "acc_off"),
+        (not state.cruiseState.available, "unavailable"), (state.cruiseState.nonAdaptive, "non_adaptive"),
+        (state.standstill, "standstill"), (state.cruiseState.standstill or state.brakeHoldActive, "hold"),
+        (state.parkingBrake, "parking_brake"), (state.brakePressed, "brake"), (state.gasPressed, "gas"),
+        (state.accFaulted, "fault"), (state.buttonEvents, "button_event"),
+        (not math.isfinite(state.vEgo) or state.vEgo <= 0, "not_moving"),
+        (not math.isfinite(target_kph) or not 0 < target_kph < 255, "invalid_target"),
+      )
+      for blocked, reason in blockers:
+        if blocked:
+          self._discard(reason)
+          return []
 
       bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
       press_counter = self._next_counter(CS)
       can_sends = [subarucan.create_es_distance(
         packer, press_counter, CS.es_distance_msg, bus, False,
         cruise_set=self.direction < 0, cruise_resume=self.direction > 0)]
+      self._trace_frame("assertion", state.canTimeNs, can_sends[0])
       self.last_assertion_ns = now_nanos
       self.frames_left = 1
       self.release_ns = now_nanos + SWIPE_RELEASE_NS
@@ -236,13 +302,17 @@ class OutbackSwipeInterface(IntelligentCruiseButtonManagementInterfaceBase):
 
     # Pending release after a transmitted assertion. Invalid or stale feedback preserves cleanup.
     if not swipe_feedback_fresh(state, cleanup=True):
+      self._defer("stale_feedback")
       return []
     if not state.cruiseState.enabled:
+      self._trace("retired", reason="acc_off")
       self.reset_outback_swipe()
       return []
 
     bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
     if not factory_cancel and (driver_button or now_nanos < self.release_ns):
+      if driver_button:
+        self._defer("driver_button")
       return []
     msg = subarucan.create_es_distance(packer, self._next_counter(CS), CS.es_distance_msg, bus,
                                        bool(factory_cancel), cruise_release=not factory_cancel)

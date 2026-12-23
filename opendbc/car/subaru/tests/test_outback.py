@@ -439,6 +439,62 @@ class TestOutback(unittest.TestCase):
     self.ci.update([(now + 2, [(addr, cancel, bus + 0x80)])])
     self.assertTrue(self.CC.request_outback_swipe(1, now + 3))
 
+  def test_swipe_trace_preserves_frames_and_request_identity(self):
+    def run(request_id):
+      self._init_outback()
+      cs = self._swipe_cs()
+      cc = structs.CarControl()
+      self.assertTrue(self.CC.request_outback_swipe(1, 0, request_id=request_id))
+      sent = []
+      for now in (0, 50_000_000):
+        cs.out.canTimeNs = CAN_TIME_BASE_NS + now
+        frame, = self.CC.update_outback_swipe(cs, cc, self.packer, 0, now)
+        sent.append(frame)
+        addr, data, bus = frame
+        self.CC.observe_cleanup([(cs.out.canTimeNs + 1, [(addr, data, bus + 0x80)])])
+      return sent
+
+    baseline = run(0)
+    with self.assertLogs("carlog", level="INFO") as logs:
+      self.assertEqual(run(1234), baseline)
+    trace = [r.msg for r in logs.records]
+    self.assertEqual([m["stage"] for m in trace], ["assertion", "returned", "release", "returned", "cleanup_confirmed"])
+    self.assertEqual({m["request_id"] for m in trace}, {1234})
+    self.assertEqual([m["payload"] for m in trace if "payload" in m], [f[1].hex() for f in baseline])
+
+  def test_swipe_trace_timeout_does_not_clear_cleanup(self):
+    cs = self._swipe_cs()
+    cc = structs.CarControl()
+    with self.assertLogs("carlog", level="INFO") as logs:
+      self.assertTrue(self.CC.request_outback_swipe(1, 0, request_id=42))
+      press, = self.CC.update_outback_swipe(cs, cc, self.packer, 0, 0)
+      self.CC.observe_cleanup([(CAN_TIME_BASE_NS + 1, [(press[0], press[1], press[2] + 0xC0)])])
+      self.assertFalse(self.CC.request_outback_swipe(1, 1, request_id=43))
+      self.CC.update_outback_swipe(cs, cc, self.packer, 5, 50_000_000)
+      for offset in (1, 2):
+        self.CC.observe_cleanup([(CAN_TIME_BASE_NS + SWIPE_FEEDBACK_FRESH_NS + offset, [])])
+      self.assertFalse(self.CC.request_outback_swipe(1, CAN_TIME_BASE_NS, request_id=44))
+    trace = [r.msg for r in logs.records]
+    self.assertEqual([(m["request_id"], m["stage"]) for m in trace],
+                     [(42, "assertion"), (42, "panda_rejected"), (43, "queue_rejected"), (42, "release"), (42, "timeout"), (44, "queue_rejected")])
+    self.assertEqual(trace[-1]["reason"], "pending_cleanup")
+    self.assertIsNotNone(self.CC.pending_cleanup)
+
+  def test_swipe_trace_discard_and_defer(self):
+    cs = self._swipe_cs(brakePressed=True)
+    cc = structs.CarControl()
+    with self.assertLogs("carlog", level="INFO") as logs:
+      self.assertTrue(self.CC.request_outback_swipe(1, 0, request_id=42))
+      self.assertEqual(self.CC.update_outback_swipe(cs, cc, self.packer, 0, 0), [])
+      cs.out.brakePressed = False
+      self.assertTrue(self.CC.request_outback_swipe(1, 1, request_id=43))
+      self.CC.update_outback_swipe(cs, cc, self.packer, 1, 1)
+      cs.out.canValid = False
+      for i in (2, 3):
+        self.assertEqual(self.CC.update_outback_swipe(cs, cc, self.packer, i, i * 50_000_000), [])
+    self.assertEqual([(r.msg["request_id"], r.msg.get("reason")) for r in logs.records],
+                     [(42, "brake"), (43, None), (43, "stale_feedback")])
+
   def test_swipe_requires_flag(self):
     self.CC.CP.safetyConfigs[0].safetyParam = int(SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS)
     self.assertFalse(self.CC.request_outback_swipe(1, 0))
