@@ -7,7 +7,7 @@ from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.subaru.carcontroller import CarController
 from opendbc.car.subaru.carstate import CarState, advance_distance_sequence
 from opendbc.car.subaru.interface import CarInterface
-from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags, SubaruSafetyFlags
+from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags, SubaruSafetyFlags, outback_swipe_enabled
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.sunnypilot.car.subaru.icbm import SWIPE_FEEDBACK_FRESH_NS
 
@@ -30,8 +30,9 @@ class TestOutback(unittest.TestCase):
     sp = CarInterface.get_params_sp(cp, model, fp, [], False, False, False)
     self.assertFalse(sp.intelligentCruiseButtonManagementAvailable)
     self.assertTrue(sp.pcmCruiseSpeed)
-    self.assertEqual(cp.safetyConfigs[0].safetyParam, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS)
-    cp.safetyConfigs[0].safetyParam |= int(SubaruSafetyFlags.OUTBACK_SWIPE)
+    self.assertEqual(cp.safetyConfigs[0].safetyParam,
+                     SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS | SubaruSafetyFlags.OUTBACK_SWIPE)
+    self.assertTrue(outback_swipe_enabled(cp))
     self.ci = CarInterface(cp, sp)
     self.CS = cast(CarState, self.ci.CS)
     self.CC = cast(CarController, self.ci.CC)
@@ -52,6 +53,7 @@ class TestOutback(unittest.TestCase):
     cp = CarInterface.get_non_essential_params(CAR.SUBARU_OUTBACK)
     self.assertFalse(cp.flags & SubaruFlags.HAS_CRUISE_BUTTONS)
     self.assertFalse(cp.safetyConfigs[0].safetyParam & SubaruSafetyFlags.OUTBACK_LKAS)
+    self.assertFalse(cp.safetyConfigs[0].safetyParam & SubaruSafetyFlags.OUTBACK_SWIPE)
     for name, button in (("Main", Button.mainCruise), ("Set", Button.setCruise), ("Resume", Button.resumeCruise)):
       for pressed, count in ((True, 1), (True, 0), (False, 1), (False, 0)):
         cs = self.update(self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {name: int(pressed)}))
@@ -437,7 +439,7 @@ class TestOutback(unittest.TestCase):
     self.ci.update([(now + 2, [(addr, cancel, bus + 0x80)])])
     self.assertTrue(self.CC.request_outback_swipe(1, now + 3))
 
-  def test_swipe_default_disabled(self):
+  def test_swipe_requires_flag(self):
     self.CC.CP.safetyConfigs[0].safetyParam = int(SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS)
     self.assertFalse(self.CC.request_outback_swipe(1, 0))
 

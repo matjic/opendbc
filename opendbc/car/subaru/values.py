@@ -58,7 +58,7 @@ class SubaruSafetyFlags(IntFlag):
   PREGLOBAL_REVERSED_DRIVER_TORQUE = 4
   OUTBACK_LKAS = 8
   OUTBACK_UNIFIED = 16
-  OUTBACK_SWIPE = 32  # Reserved for isolated testing, never set by fingerprint detection
+  OUTBACK_SWIPE = 32  # Live swipe set-speed adjustment, set with OUTBACK_LKAS
 
 
 class SubaruFlags(IntFlag):
