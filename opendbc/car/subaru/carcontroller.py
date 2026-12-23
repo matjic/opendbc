@@ -6,6 +6,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
 from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
 
+from opendbc.sunnypilot.car.subaru.icbm import OutbackSwipeInterface
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
@@ -14,10 +15,11 @@ MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
 
 
-class CarController(CarControllerBase, SnGCarController):
+class CarController(CarControllerBase, SnGCarController, OutbackSwipeInterface):
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     SnGCarController.__init__(self, CP, CP_SP)
+    OutbackSwipeInterface.__init__(self, CP, CP_SP)
     self.apply_torque_last = 0
 
     self.cruise_button_prev = 0
@@ -120,9 +122,13 @@ class CarController(CarControllerBase, SnGCarController):
                                                         self.CP.openpilotLongitudinalControl, cruise_brake > 0, cruise_throttle))
       else:
         if pcm_cancel_cmd:
+          self.reset_outback_swipe()
           if not (self.CP.flags & SubaruFlags.HYBRID):
+            cancel_counter = self.outback_cancel_counter(CS)
             bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
-            can_sends.append(subarucan.create_es_distance(self.packer, CS.es_distance_msg["COUNTER"] + 1, CS.es_distance_msg, bus, pcm_cancel_cmd))
+            can_sends.append(subarucan.create_es_distance(self.packer, cancel_counter, CS.es_distance_msg, bus, pcm_cancel_cmd))
+        else:
+          can_sends.extend(self.update_outback_swipe(CS, CC, self.packer, self.frame, now_nanos))
 
       if self.CP.flags & SubaruFlags.DISABLE_EYESIGHT:
         # Tester present (keeps eyesight disabled)

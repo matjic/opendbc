@@ -182,6 +182,10 @@ class CANParser:
     self.message_states[msg.address] = state
 
   @property
+  def last_update_nanos(self) -> int:
+    return self._last_update_nanos
+
+  @property
   def bus_timeout(self) -> bool:
     ignore_alive = all(s.ignore_alive for s in self.message_states.values())
     bus_timeout_threshold = 500 * 1_000_000

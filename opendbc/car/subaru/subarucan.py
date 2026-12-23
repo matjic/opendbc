@@ -26,7 +26,8 @@ def create_steering_status(packer):
   return packer.make_can_msg("ES_LKAS_State", 0, {})
 
 
-def create_es_distance(packer, frame, es_distance_msg, bus, pcm_cancel_cmd, long_enabled = False, brake_cmd = False, cruise_throttle = 0):
+def create_es_distance(packer, frame, es_distance_msg, bus, pcm_cancel_cmd, long_enabled = False, brake_cmd = False, cruise_throttle = 0,
+                       cruise_set = False, cruise_resume = False, cruise_release = False):
   values = {s: es_distance_msg[s] for s in [
     "CHECKSUM",
     "Signal1",
@@ -64,6 +65,11 @@ def create_es_distance(packer, frame, es_distance_msg, bus, pcm_cancel_cmd, long
     values["Cruise_Cancel"] = 1
     values["Cruise_Set"] = 0
     values["Cruise_Resume"] = 0
+    values["Cruise_Throttle"] = 1818 # inactive throttle
+  elif cruise_set or cruise_resume or cruise_release:
+    values["Cruise_Cancel"] = 0
+    values["Cruise_Set"] = int(cruise_set)
+    values["Cruise_Resume"] = int(cruise_resume)
     values["Cruise_Throttle"] = 1818 # inactive throttle
 
   return packer.make_can_msg("ES_Distance", bus, values)

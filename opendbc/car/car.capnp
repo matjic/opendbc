@@ -175,6 +175,7 @@ struct CarState {
   wheelSpeeds @2 :WheelSpeeds;
 
   gasPressed @4 :Bool;    # this is user pedal only
+  gasPressedAny @65 :Bool;  # Any accepted throttle sample in this CarState update
 
   brakePressed @6 :Bool;  # this is user pedal only
   regenBraking @45 :Bool; # this is user pedal only
@@ -196,6 +197,10 @@ struct CarState {
   stockAeb @30 :Bool;
   stockLkas @59 :Bool;
   outbackLkasReady @62 :Bool;  # Fresh EyeSight Ready or Active state for unified engagement
+  esDistanceTsNanos @63 :UInt64;  # Raw accepted ES_Distance sample timestamp
+  cruiseControlTsNanos @64 :UInt64;  # Raw accepted CruiseControl sample timestamp
+  outbackFactoryCancel @66 :Bool;  # Any accepted ES_Distance sample in this CarState update
+  canTimeNs @67 :UInt64;  # Latest accepted CAN event timestamp across parsers
   stockFcw @31 :Bool;
   espDisabled @32 :Bool;
   accFaulted @42 :Bool;
@@ -242,6 +247,7 @@ struct CarState {
     enabled @0 :Bool;
     speed @1 :Float32;
     speedCluster @6 :Float32;  # Set speed as shown on instrument cluster
+    speedClusterMetric @7 :Bool;  # Whether the factory cluster target uses km/h rather than mph
     available @2 :Bool;
     standstill @4 :Bool;
     nonAdaptive @5 :Bool;

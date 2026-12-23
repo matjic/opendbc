@@ -6,6 +6,7 @@ from opendbc.car.subaru.values import SubaruSafetyFlags
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruSafetyFlagsSP
 from opendbc.car.structs import CarParams
 import opendbc.safety.tests.common as common
+from opendbc.safety.tests.libsafety import libsafety_py
 from functools import partial
 class SubaruMsg(enum.IntEnum):
   Brake_Status      = 0x13c
@@ -185,6 +186,264 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
     for hud in (0, 0, 1):
       self._outback_sample(hud, acc=acc)
       self.assertEqual(self.safety.get_controls_allowed_lateral(), hud == 1)
+
+  def _outback_adjust(self, *, cruise_set=False, cruise_resume=False, cancel=False, throttle=None, brake_active=False, epb=False):
+    throttle = self.INACTIVE_GAS if throttle is None else throttle
+    values = {"Cruise_Cancel": cancel, "Cruise_Throttle": throttle, "Cruise_Set": cruise_set,
+              "Cruise_Resume": cruise_resume, "Cruise_Brake_Active": brake_active, "Cruise_EPB": epb}
+    return self.packer.make_can_msg_safety("ES_Distance", self.ALT_MAIN_BUS, values)
+
+  OUTBACK_INPUT_STREAMS = ("switch", "cruise", "wheel", "brake", "throttle")
+
+  def _outback_input_msg(self, source, *, acc=True, main=True, held=False, moving=True, brake=False, gas=False):
+    if source == "switch":
+      return self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Main": held})
+    if source == "cruise":
+      return self.packer.make_can_msg_safety("CruiseControl", SUBARU_ALT_BUS, {"Cruise_On": main, "Cruise_Activated": acc})
+    if source == "wheel":
+      return self._speed_msg(10 if moving else 0)
+    if source == "brake":
+      return self._user_brake_msg(brake)
+    if source == "throttle":
+      return self._user_gas_msg(gas)
+    raise ValueError(source)
+
+  def _outback_refresh_inputs(self, *, streams=None, acc=True, main=True, held=False, moving=True, brake=False, gas=False, dt=0):
+    self.now_us += dt
+    self.safety.set_timer(self.now_us)
+    for source in (self.OUTBACK_INPUT_STREAMS if streams is None else streams):
+      msg = self._outback_input_msg(source, acc=acc, main=main, held=held, moving=moving, brake=brake, gas=gas)
+      self.assertTrue(self._rx(msg))
+
+  def _outback_swipe_ready(self, *, acc=True, moving=True, brake=False, gas=False):
+    self._outback_init()
+    self._outback_refresh_inputs(acc=acc, moving=moving, brake=brake, gas=gas, dt=100_000)
+
+  def _outback_swipe_tick(self, dt=10_000):
+    self.now_us += dt
+    self.safety.set_timer(self.now_us)
+
+  def test_outback_swipe_adjust_gating(self):
+    self._outback_swipe_ready()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True, cruise_resume=True)))
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True, cancel=True)))
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True, throttle=self.INACTIVE_GAS - 1)))
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+    for kwargs in ({"moving": False}, {"brake": True}, {"gas": True}, {"acc": False}):
+      with self.subTest(**kwargs):
+        self._outback_swipe_ready(**kwargs)
+        self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+        self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+
+  def test_outback_swipe_repeated_requests_and_cooldown(self):
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_resume=True)))
+    for _ in range(199):
+      self._outback_refresh_inputs(dt=10_000)
+      self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self._outback_refresh_inputs(dt=10_000)
+    self.assertTrue(self._tx(self._outback_adjust()))
+    self._outback_refresh_inputs(dt=789_999)
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    self._outback_refresh_inputs(dt=1)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_cooldown_independent_of_zero_timestamp(self):
+    self._outback_init()
+    self.safety.set_timer(self.now_us)
+    self._outback_refresh_inputs(dt=0)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+    self._outback_refresh_inputs(dt=799_999)
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    self._outback_refresh_inputs(dt=1)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_rejects_unsolicited_releases(self):
+    for brake_active in (False, True):
+      for epb in (False, True):
+        with self.subTest(brake_active=brake_active, epb=epb):
+          self._outback_init()
+          self.assertFalse(self._tx(self._outback_adjust(brake_active=brake_active, epb=epb)))
+          self.assertTrue(self._tx(self._outback_adjust(cancel=True, brake_active=brake_active, epb=epb)))
+          self.assertFalse(self._tx(self._outback_adjust(brake_active=brake_active, epb=epb)))
+
+  def test_outback_swipe_release_survives_condition_changes(self):
+    for condition in ("brake", "gas", "buttons", "stale"):
+      with self.subTest(condition=condition):
+        self._outback_swipe_ready()
+        self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+        if condition == "brake":
+          self.assertTrue(self._rx(self._user_brake_msg(True)))
+        elif condition == "gas":
+          self.assertTrue(self._rx(self._user_gas_msg(True)))
+        elif condition == "buttons":
+          self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Main": 1})))
+        else:
+          self._outback_swipe_tick(150_001)
+        self.assertTrue(self._tx(self._outback_adjust()))
+        self.assertFalse(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_standalone_cancel_clears_latch(self):
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_resume=True)))
+    self.assertTrue(self._tx(self._outback_adjust(cancel=True)))
+    self.assertFalse(self._tx(self._outback_adjust()))
+
+    self._outback_refresh_inputs(dt=800_000)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertFalse(self._tx(self._outback_adjust(cancel=True, throttle=self.INACTIVE_GAS - 1)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+    self._outback_refresh_inputs(dt=800_000)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self._outback_sample(acc=False)
+    self.assertFalse(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_cleanup_and_cancel_ignore_stale_inputs(self):
+    self._outback_init()
+    self.safety.set_timer(self.now_us)
+    self.assertTrue(self._tx(self._outback_adjust(cancel=True)))
+    self.assertFalse(self._tx(self._outback_adjust()))
+
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self._outback_swipe_tick(150_001)
+    self.assertTrue(self._tx(self._outback_adjust()))
+    self.assertFalse(self._tx(self._outback_adjust()))
+
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_resume=True)))
+    self._outback_swipe_tick(150_001)
+    self.assertTrue(self._tx(self._outback_adjust(cancel=True)))
+    self.assertFalse(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_requires_fresh_inputs(self):
+    for missing in self.OUTBACK_INPUT_STREAMS:
+      with self.subTest(missing=missing):
+        others = [s for s in self.OUTBACK_INPUT_STREAMS if s != missing]
+        self._outback_init()
+        self._outback_refresh_inputs(streams=others, dt=100_000)
+        self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+        self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+        self._outback_refresh_inputs(streams=(missing,), dt=0)
+        self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+        self.assertTrue(self._tx(self._outback_adjust()))
+
+        self._outback_swipe_ready()
+        self._outback_refresh_inputs(streams=others, dt=150_000)
+        self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+        self.assertTrue(self._tx(self._outback_adjust()))
+
+        self._outback_swipe_ready()
+        self._outback_refresh_inputs(streams=others, dt=150_001)
+        self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+        self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+        self._outback_refresh_inputs(streams=(missing,), dt=0)
+        self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+        self.assertTrue(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_invalid_samples_do_not_refresh_inputs(self):
+    for source in self.OUTBACK_INPUT_STREAMS:
+      for kind in ("invalid", "checksum_bad", "counter_invalid"):
+        for boundary_dt, allowed in ((150_000, True), (150_001, False)):
+          with self.subTest(source=source, kind=kind, boundary_dt=boundary_dt):
+            others = [s for s in self.OUTBACK_INPUT_STREAMS if s != source]
+            # Disable MADS so a rejected RX frame only clears controls_allowed;
+            # main_released and the swipe inputs otherwise remain eligible.
+            self._outback_init(mads=False)
+            self._outback_refresh_inputs(acc=True, moving=True, brake=False, gas=False, dt=100_000)
+
+            msg = self._outback_input_msg(source, acc=True, moving=True, brake=False, gas=False)
+            self.assertTrue(self._rx(msg))
+            dat = bytes(libsafety_py.ffi.buffer(msg.data, 8))
+            if kind == "counter_invalid":
+              for _ in range(common.MAX_WRONG_COUNTERS - 1):
+                self.assertTrue(self._rx(msg))
+              invalid_msg = msg
+            elif kind == "checksum_bad":
+              invalid_msg = libsafety_py.make_CANPacket(msg.addr, msg.bus, dat)
+              invalid_msg.data[0] ^= 1
+            else:
+              invalid_msg = libsafety_py.make_CANPacket(msg.addr, msg.bus, dat[:7])
+
+            self._outback_refresh_inputs(streams=others, dt=150_001)
+            if kind == "invalid":
+              # A frame with a non-matching DLC is ignored by the RX check.
+              self.assertTrue(self._rx(invalid_msg))
+            else:
+              self.assertFalse(self._rx(invalid_msg))
+
+            # An invalid RX frame clears controls_allowed; restore only that
+            # eligibility so rejection depends on the stale source stream.
+            self.safety.set_controls_allowed(True)
+            self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+            self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+
+            self.assertTrue(self._rx(self._outback_input_msg(source, acc=True, moving=True, brake=False, gas=False)))
+            self._outback_refresh_inputs(streams=others, dt=boundary_dt)
+            self.assertEqual(self._tx(self._outback_adjust(cruise_set=True)), allowed)
+            if allowed:
+              self.assertTrue(self._tx(self._outback_adjust()))
+            else:
+              self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+
+  def test_outback_swipe_requires_acc_main_on(self):
+    self._outback_swipe_ready()
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_acc_main_on())
+    self._outback_refresh_inputs(main=False, acc=True, dt=0)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+    self._outback_refresh_inputs(main=True, acc=True, dt=0)
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_interrupted_release_recovers_without_repeated_assertion(self):
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    for _ in range(2):
+      self._outback_swipe_tick(400_000)
+      self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    # The interrupted release remains valid even after its inputs go stale.
+    self.assertTrue(self._tx(self._outback_adjust()))
+    self.assertFalse(self._tx(self._outback_adjust()))
+
+    self._outback_refresh_inputs(acc=True, dt=100_000)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+
+  def test_outback_swipe_driver_priority(self):
+    for button in ("Main", "Set", "Resume"):
+      with self.subTest(button=button):
+        self._outback_swipe_ready()
+        self._outback_swipe_tick()
+        self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {button: 1})))
+        for _ in range(100):
+          self._outback_swipe_tick()
+          self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+
+    self._outback_swipe_ready()
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Resume": 1})))
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertTrue(self._tx(self._outback_adjust()))
+    self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Resume": 0})))
+    self._outback_refresh_inputs(acc=True, dt=800_000)
+    self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
 
   def _outback_bad_checksum(self, msg):
     msg.data[0] ^= 1

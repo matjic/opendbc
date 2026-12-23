@@ -31,9 +31,17 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     cp_alt = can_parsers[Bus.alt]
     ret = structs.CarState()
     ret_sp = structs.CarStateSP()
+    ret.canTimeNs = max((getattr(parser, "last_update_nanos", 0) for parser in can_parsers.values()
+                         if parser is not None), default=0)
 
-    throttle_msg = cp.vl["Throttle"] if not (self.CP.flags & SubaruFlags.HYBRID) else cp_alt.vl["Throttle_Hybrid"]
+    if self.CP.flags & SubaruFlags.HYBRID:
+      throttle_msg = cp_alt.vl["Throttle_Hybrid"]
+      throttle_samples = cp_alt.vl_all["Throttle_Hybrid"]["Throttle_Pedal"]
+    else:
+      throttle_msg = cp.vl["Throttle"]
+      throttle_samples = cp.vl_all["Throttle"]["Throttle_Pedal"]
     ret.gasPressed = throttle_msg["Throttle_Pedal"] > 1e-5
+    ret.gasPressedAny = any(value > 1e-5 for value in throttle_samples)
     if self.CP.flags & SubaruFlags.PREGLOBAL:
       ret.brakePressed = cp.vl["Brake_Pedal"]["Brake_Pedal"] > 0
     else:
@@ -41,8 +49,10 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       ret.brakePressed = cp_brakes.vl["Brake_Status"]["Brake"] == 1
 
     cp_es_distance = cp_alt if self.CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID) else cp_cam
+    ret.outbackFactoryCancel = False
     if not (self.CP.flags & SubaruFlags.HYBRID):
       eyesight_fault = bool(cp_es_distance.vl["ES_Distance"]["Cruise_Fault"])
+      ret.outbackFactoryCancel = any(cp_es_distance.vl_all["ES_Distance"]["Cruise_Cancel"])
 
       # if openpilot is controlling long, an eyesight fault is a non-critical fault. otherwise it's an ACC fault
       if self.CP.openpilotLongitudinalControl:
@@ -110,8 +120,10 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
       ret.cruiseState.available = cp_cruise.vl["CruiseControl"]["Cruise_On"] != 0
     ret.cruiseState.speed = cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"] * CV.KPH_TO_MS
 
-    if (self.CP.flags & SubaruFlags.PREGLOBAL and cp.vl["Dash_State2"]["UNITS"] == 1) or \
-       (not (self.CP.flags & SubaruFlags.PREGLOBAL) and cp.vl["Dashlights"]["UNITS"] == 1):
+    cluster_imperial = ((self.CP.flags & SubaruFlags.PREGLOBAL and cp.vl["Dash_State2"]["UNITS"] == 1) or
+                        (not (self.CP.flags & SubaruFlags.PREGLOBAL) and cp.vl["Dashlights"]["UNITS"] == 1))
+    ret.cruiseState.speedClusterMetric = not cluster_imperial
+    if cluster_imperial:
       ret.cruiseState.speed *= CV.MPH_TO_KPH
 
     ret.seatbeltUnlatched = cp.vl["Dashlights"]["SEATBELT_FL"] == 1
@@ -144,9 +156,11 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
 
         self.es_status_msg = copy.copy(cp_es_brake.vl["ES_Status"])
         self.cruise_control_msg = copy.copy(cp_cruise.vl["CruiseControl"])
+        ret.cruiseControlTsNanos = cp_cruise.ts_nanos["CruiseControl"]["Cruise_On"]
 
     if not (self.CP.flags & SubaruFlags.HYBRID):
       self.es_distance_msg = copy.copy(cp_es_distance.vl["ES_Distance"])
+      ret.esDistanceTsNanos = cp_es_distance.ts_nanos["ES_Distance"]["COUNTER"]
 
     self.es_dashstatus_msg = copy.copy(cp_cam.vl["ES_DashStatus"])
     if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:

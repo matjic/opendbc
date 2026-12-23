@@ -39,6 +39,9 @@
 #define SUBARU_ALT_BUS  1U
 #define SUBARU_CAM_BUS  2U
 
+#define SUBARU_SWIPE_MIN_INTERVAL 800000U
+#define SUBARU_SWIPE_INPUT_TIMEOUT 150000U
+
 #define SUBARU_BASE_TX_MSGS(alt_bus, lkas_msg) \
   {(lkas_msg),                   SUBARU_MAIN_BUS, 8, .check_relay = true},  \
   {MSG_SUBARU_ES_DashStatus,     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
@@ -77,6 +80,10 @@ static uint32_t subaru_compute_checksum(const CANPacket_t *msg) {
   return checksum;
 }
 
+static bool subaru_outback_input_fresh(uint32_t ts, bool seen) {
+  return seen && (safety_get_ts_elapsed(safety_ts, ts) <= SUBARU_SWIPE_INPUT_TIMEOUT);
+}
+
 static void subaru_outback_rx_fault(void) {
   // Discard requests even if lateral was already paused. Do not carry a
   // partial Off -> Ready sequence or a unified enable across an RX fault.
@@ -93,8 +100,8 @@ static void subaru_outback_rx_fault(void) {
 static void subaru_outback_lkas(int hud) {
   const uint32_t gap = safety_get_ts_elapsed(safety_ts, safety.subaru_lkas_ts);
   const bool stable = safety.acc_main_on && safety.subaru_main_released &&
-                      (safety_get_ts_elapsed(safety_ts, safety.subaru_switch_ts) <= 150000U) &&
-                      (safety_get_ts_elapsed(safety_ts, safety.subaru_cruise_ts) <= 150000U);
+                      subaru_outback_input_fresh(safety.subaru_switch_ts, safety.subaru_switch_seen) &&
+                      subaru_outback_input_fresh(safety.subaru_cruise_ts, safety.subaru_cruise_seen);
   if (!stable || (gap == 0U) || (gap > 250000U)) {
     safety.subaru_lkas_off_samples = 0U;
   }
@@ -156,7 +163,9 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
 
   if (safety_setup.subaru_outback_lkas && msg_matches(msg, MSG_SUBARU_Cruise_Buttons, SUBARU_ALT_BUS)) {
     safety.subaru_switch_ts = safety_ts;
+    safety.subaru_switch_seen = true;
     safety.subaru_main_released = !GET_BIT(msg, 42U);
+    safety.subaru_driver_buttons = GET_BIT(msg, 42U) || GET_BIT(msg, 43U) || GET_BIT(msg, 44U);
     if (!safety.subaru_main_released) {
       safety.subaru_lkas_off_samples = 0U;
     }
@@ -166,6 +175,9 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
+    if (safety_setup.subaru_outback_lkas && !cruise_engaged) {
+      safety.subaru_swipe_active = false;
+    }
     // Only an actual ACC engagement with Main already on can request unified
     // steering. Give an Off edge priority across adjacent CAN frames.
     if (safety_setup.subaru_outback_lkas) {
@@ -174,11 +186,12 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
       safety.subaru_unified_eligible = GET_FLAG(safety_setup.current_safety_param, SUBARU_PARAM_OUTBACK_UNIFIED) &&
                                       safety.subaru_lkas_ready && (safety_get_ts_elapsed(safety_ts, safety.subaru_lkas_ts) <= 250000U) &&
                                       safety.acc_main_on && safety.subaru_main_released &&
-                                      (safety_get_ts_elapsed(safety_ts, safety.subaru_switch_ts) <= 150000U) && !safety.subaru_off_seen;
+                                      subaru_outback_input_fresh(safety.subaru_switch_ts, safety.subaru_switch_seen) && !safety.subaru_off_seen;
     }
     safety.acc_main_on = GET_BIT(msg, 40U);
     if (safety_setup.subaru_outback_lkas) {
       safety.subaru_cruise_ts = safety_ts;
+      safety.subaru_cruise_seen = true;
       if (!safety.acc_main_on) {
         safety.subaru_lkas_off_samples = 0U;
         safety.m_mads_state.controls_requested_lateral = false;
@@ -194,14 +207,26 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     uint32_t fl = (GET_BYTES_LE(msg, 6, 2) >> 3) & 0x1FFFU;
 
     safety.vehicle_moving = (fr | rr | rl | fl) != 0U;
+    if (safety_setup.subaru_outback_lkas) {
+      safety.subaru_wheel_ts = safety_ts;
+      safety.subaru_wheel_seen = true;
+    }
   }
 
   if (msg_matches(msg, MSG_SUBARU_Brake_Status, alt_main_bus)) {
     safety.brake_pressed = GET_BIT(msg, 62U);
+    if (safety_setup.subaru_outback_lkas) {
+      safety.subaru_brake_ts = safety_ts;
+      safety.subaru_brake_seen = true;
+    }
   }
 
   if (msg_matches(msg, MSG_SUBARU_Throttle, SUBARU_MAIN_BUS)) {
     safety.gas_pressed = msg->data[4] != 0U;
+    if (safety_setup.subaru_outback_lkas) {
+      safety.subaru_throttle_ts = safety_ts;
+      safety.subaru_throttle_seen = true;
+    }
   }
 }
 
@@ -245,8 +270,34 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     bool cruise_set = GET_BIT(msg, 57U);
     bool cruise_resume = GET_BIT(msg, 58U);
 
-    // Stock longitudinal only allows a standalone cancel with inactive throttle.
-    violation = (cruise_throttle != (uint32_t)SUBARU_LONG_LIMITS.inactive_gas) || !cruise_cancel || cruise_set || cruise_resume;
+    // A swipe is one asserted edge followed by a neutral host release. Repeated
+    // assertions stay latched out until that release and the swipe debounce expire.
+    bool valid_throttle = cruise_throttle == (uint32_t)SUBARU_LONG_LIMITS.inactive_gas;
+    bool standalone_cancel = cruise_cancel && !cruise_set && !cruise_resume;
+    bool swipe_release = !cruise_cancel && !cruise_set && !cruise_resume &&
+                         safety_setup.subaru_outback_lkas && safety.subaru_swipe_active;
+    if (valid_throttle && (standalone_cancel || swipe_release)) {
+      safety.subaru_swipe_active = false;
+    }
+    bool interval_elapsed = !safety.subaru_swipe_seen ||
+                            (safety_get_ts_elapsed(safety_ts, safety.subaru_swipe_ts) >= SUBARU_SWIPE_MIN_INTERVAL);
+    bool fresh_swipe_inputs =
+        subaru_outback_input_fresh(safety.subaru_switch_ts, safety.subaru_switch_seen) &&
+        subaru_outback_input_fresh(safety.subaru_cruise_ts, safety.subaru_cruise_seen) &&
+        subaru_outback_input_fresh(safety.subaru_wheel_ts, safety.subaru_wheel_seen) &&
+        subaru_outback_input_fresh(safety.subaru_brake_ts, safety.subaru_brake_seen) &&
+        subaru_outback_input_fresh(safety.subaru_throttle_ts, safety.subaru_throttle_seen);
+    bool swipe_adjust = valid_throttle && !cruise_cancel && (cruise_set != cruise_resume) &&
+                        safety_setup.subaru_outback_lkas && safety.controls_allowed && safety.acc_main_on &&
+                        safety.subaru_main_released &&
+                        !safety.subaru_driver_buttons && !safety.subaru_swipe_active && interval_elapsed && fresh_swipe_inputs &&
+                        safety.vehicle_moving && !safety.brake_pressed && !safety.gas_pressed;
+    if (swipe_adjust) {
+      safety.subaru_swipe_active = true;
+      safety.subaru_swipe_seen = true;
+      safety.subaru_swipe_ts = safety_ts;
+    }
+    violation = !valid_throttle || !(standalone_cancel || swipe_release || swipe_adjust);
   }
 
   if (violation) {
@@ -279,6 +330,9 @@ static safety_config subaru_init(uint16_t param) {
   safety_setup.subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
 
   safety_setup.subaru_outback_lkas = safety_setup.subaru_gen2 && GET_FLAG(param, SUBARU_PARAM_OUTBACK_LKAS);
+  safety.subaru_swipe_active = false;
+  safety.subaru_swipe_seen = false;
+  safety.subaru_swipe_ts = 0U;
   subaru_common_init();
 
   // TODO: re-enable once more work is done on the limits

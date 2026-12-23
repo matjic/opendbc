@@ -353,6 +353,18 @@ typedef struct {
   uint32_t subaru_lkas_ts;
   uint32_t subaru_switch_ts;
   uint32_t subaru_cruise_ts;
+  uint32_t subaru_wheel_ts;
+  uint32_t subaru_brake_ts;
+  uint32_t subaru_throttle_ts;
+  bool subaru_switch_seen;
+  bool subaru_cruise_seen;
+  bool subaru_wheel_seen;
+  bool subaru_brake_seen;
+  bool subaru_throttle_seen;
+  bool subaru_driver_buttons;
+  bool subaru_swipe_active;
+  bool subaru_swipe_seen;
+  uint32_t subaru_swipe_ts;
 
   bool tesla_stock_aeb;
   // Only rising edges while controls are not allowed are considered for these systems:
