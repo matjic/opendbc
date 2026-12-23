@@ -6,12 +6,21 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
 
+from opendbc.sunnypilot.car.subaru.icbm import SWIPE_FEEDBACK_FRESH_NS
 from opendbc.sunnypilot.car.subaru.mads import MadsCarState
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarState
 
 
 ButtonType = structs.CarState.ButtonEvent.Type
 CRUISE_BUTTONS = {"Main": ButtonType.mainCruise, "Set": ButtonType.setCruise, "Resume": ButtonType.resumeCruise}
+
+
+def advance_distance_sequence(previous: int | None, counter: int) -> int:
+  """Extend a four-bit counter. Treat jumps of half a cycle or more as ambiguous."""
+  if previous is None:
+    return counter
+  delta = (counter - previous) % 16
+  return previous + delta if delta < 8 else previous
 
 
 class CarState(CarStateBase, MadsCarState, SnGCarState):
@@ -22,8 +31,30 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.shifter_values = can_define.dv["Transmission"]["Gear"]
 
+    self.distance_sequence: int | None = None
+    self.distance_candidate: int | None = None
+    self.distance_candidate_count = 0
+    self.swipe_sample_times: tuple[int, ...] = ()
     self.cruise_buttons_prev = dict.fromkeys(CRUISE_BUTTONS, 0)
     self.angle_rate_calulator = CanSignalRateCalculator(50)
+
+  def _observe_distance(self, counter: int) -> bool:
+    self.distance_sequence = advance_distance_sequence(self.distance_sequence, counter)
+    if self.distance_sequence % 16 == counter:
+      self.distance_candidate = None
+      self.distance_candidate_count = 0
+      return True
+
+    # A lone backwards sample cannot prove a wrap. Three ordered samples
+    # after a gap establish a new baseline for cleanup and standalone CANCEL.
+    ordered = self.distance_candidate is not None and (self.distance_candidate + 1) % 16 == counter
+    self.distance_candidate_count = self.distance_candidate_count + 1 if ordered else 1
+    self.distance_candidate = counter
+    if self.distance_candidate_count >= 3:
+      self.distance_sequence += (counter - self.distance_sequence) % 16
+      self.distance_candidate = None
+      self.distance_candidate_count = 0
+    return False
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -52,7 +83,21 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     ret.outbackFactoryCancel = False
     if not (self.CP.flags & SubaruFlags.HYBRID):
       eyesight_fault = bool(cp_es_distance.vl["ES_Distance"]["Cruise_Fault"])
-      ret.outbackFactoryCancel = any(cp_es_distance.vl_all["ES_Distance"]["Cruise_Cancel"])
+      distance_samples = cp_es_distance.vl_all["ES_Distance"]
+      ret.outbackFactoryCancel = any(distance_samples["Cruise_Cancel"])
+      if self.CP.carFingerprint == CAR.SUBARU_OUTBACK:
+        # Count actual transitions across batches, including a complete wrap.
+        for counter in distance_samples["COUNTER"]:
+          if not self._observe_distance(int(counter)):
+            ret.outbackSwipeInterrupted = True
+        # An ambiguous jump blocks new gestures until the observed counter
+        # agrees with the tracked sequence. CANCEL and cleanup remain available.
+        distance = cp_es_distance.vl["ES_Distance"]
+        if self.distance_sequence is not None and self.distance_sequence % 16 != distance["COUNTER"]:
+          ret.outbackSwipeInterrupted = True
+        ret.outbackFactoryCancel |= bool(distance["Cruise_Cancel"])
+        if any(distance[name] or any(distance_samples[name]) for name in ("Cruise_Set", "Cruise_Resume", "Cruise_Fault")):
+          ret.outbackSwipeInterrupted = True
 
       # if openpilot is controlling long, an eyesight fault is a non-critical fault. otherwise it's an ACC fault
       if self.CP.openpilotLongitudinalControl:
@@ -118,6 +163,12 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     else:
       ret.cruiseState.enabled = cp_cruise.vl["CruiseControl"]["Cruise_Activated"] != 0
       ret.cruiseState.available = cp_cruise.vl["CruiseControl"]["Cruise_On"] != 0
+      if self.CP.carFingerprint == CAR.SUBARU_OUTBACK:
+        samples = cp_cruise.vl_all["CruiseControl"]
+        wheels = cp_wheels.vl_all["Wheel_Speeds"]
+        stopped = any(not any(row) for row in zip(wheels["FL"], wheels["FR"], wheels["RL"], wheels["RR"], strict=True))
+        ret.outbackSwipeInterrupted |= (stopped or any(cp_brakes.vl_all["Brake_Status"]["Brake"]) or
+                                        not all(samples["Cruise_Activated"]) or not all(samples["Cruise_On"]))
     ret.cruiseState.speed = cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"] * CV.KPH_TO_MS
 
     cluster_imperial = ((self.CP.flags & SubaruFlags.PREGLOBAL and cp.vl["Dash_State2"]["UNITS"] == 1) or
@@ -125,6 +176,15 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
     ret.cruiseState.speedClusterMetric = not cluster_imperial
     if cluster_imperial:
       ret.cruiseState.speed *= CV.MPH_TO_KPH
+
+    if self.CP.carFingerprint == CAR.SUBARU_OUTBACK:
+      dash = cp_cam.vl_all["ES_DashStatus"]
+      ret.esDashStatusTsNanos = cp_cam.ts_nanos["ES_DashStatus"]["Cruise_Set_Speed"]
+      scale = CV.MPH_TO_KPH if cluster_imperial else 1.
+      ret.outbackSwipeInterrupted |= (cp_cam.vl["ES_DashStatus"]["Cruise_State"] in (1, 3) or
+                                      any(v in (1, 3) for v in dash["Cruise_State"]) or
+                                      any(dash["Conventional_Cruise"]) or
+                                      any(not 0 < v * scale < 255 for v in dash["Cruise_Set_Speed"]))
 
     ret.seatbeltUnlatched = cp.vl["Dashlights"]["SEATBELT_FL"] == 1
     ret.doorOpen = any([cp.vl["BodyInfo"]["DOOR_OPEN_RR"],
@@ -175,6 +235,21 @@ class CarState(CarStateBase, MadsCarState, SnGCarState):
           events.extend(create_button_events(int(value), self.cruise_buttons_prev[name], {1: button_type}))
           self.cruise_buttons_prev[name] = int(value)
       ret.buttonEvents = events
+      if self.CP.carFingerprint == CAR.SUBARU_OUTBACK:
+        # Use the oldest of the four remaining Panda inputs. A future sample
+        # invalidates the group even if the minimum looks current.
+        driver_ts = (cp_alt.ts_nanos["Cruise_Buttons"]["Main"], cp_alt.ts_nanos["Brake_Status"]["Brake"],
+                     cp_alt.ts_nanos["Wheel_Speeds"]["FL"], cp.ts_nanos["Throttle"]["Throttle_Pedal"])
+        if max(driver_ts) <= ret.canTimeNs:
+          ret.outbackDriverInputsTsNanos = min(driver_ts)
+
+        # A delayed drain can contain both an outage and its recovery. Compare
+        # each accepted stream with the last observation before reducing ages.
+        times = (*driver_ts, ret.esDistanceTsNanos, ret.esDashStatusTsNanos, ret.cruiseControlTsNanos)
+        if self.swipe_sample_times:
+          ret.outbackSwipeInterrupted |= any(old > 0 and not 0 <= new - old <= SWIPE_FEEDBACK_FRESH_NS
+                                            for old, new in zip(self.swipe_sample_times, times, strict=True))
+        self.swipe_sample_times = times
 
     MadsCarState.update_mads(self, ret, can_parsers)
     SnGCarState.update_sng(self, ret, can_parsers)

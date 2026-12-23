@@ -58,6 +58,7 @@ class SubaruSafetyFlags(IntFlag):
   PREGLOBAL_REVERSED_DRIVER_TORQUE = 4
   OUTBACK_LKAS = 8
   OUTBACK_UNIFIED = 16
+  OUTBACK_SWIPE = 32  # Reserved for isolated testing, never set by fingerprint detection
 
 
 class SubaruFlags(IntFlag):
@@ -218,6 +219,12 @@ class CAR(Platforms):
 
 def uses_directional_lkas(CP: "CarParams | None") -> bool:
   return CP is not None and CP.carFingerprint == CAR.SUBARU_OUTBACK and bool(CP.flags & SubaruFlags.HAS_CRUISE_BUTTONS)
+
+
+def outback_swipe_enabled(CP: "CarParams | None") -> bool:
+  required = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS | SubaruSafetyFlags.OUTBACK_SWIPE
+  return (CP is not None and uses_directional_lkas(CP) and bool(CP.safetyConfigs) and
+          CP.safetyConfigs[0].safetyParam & required == required)
 
 
 def supports_subaru_stop_and_go(CP: "CarParams | None" = None, *, platform: str | None = None) -> bool:

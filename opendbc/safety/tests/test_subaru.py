@@ -163,8 +163,10 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
 
   TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS)
 
-  def _outback_init(self, *, mads=True, disengage=False, pause=False, unified=False):
+  def _outback_init(self, *, mads=True, disengage=False, pause=False, unified=False, swipe=True):
     flags = self.SAFETY_PARAM | SubaruSafetyFlags.OUTBACK_LKAS
+    if swipe:
+      flags |= SubaruSafetyFlags.OUTBACK_SWIPE
     if unified:
       flags |= SubaruSafetyFlags.OUTBACK_UNIFIED
     self.safety.set_safety_hooks(self.SAFETY_MODEL, flags)
@@ -193,9 +195,11 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
               "Cruise_Resume": cruise_resume, "Cruise_Brake_Active": brake_active, "Cruise_EPB": epb}
     return self.packer.make_can_msg_safety("ES_Distance", self.ALT_MAIN_BUS, values)
 
-  OUTBACK_INPUT_STREAMS = ("switch", "cruise", "wheel", "brake", "throttle")
+  OUTBACK_INPUT_STREAMS = ("switch", "cruise", "wheel", "brake", "throttle", "dash")
 
   def _outback_input_msg(self, source, *, acc=True, main=True, held=False, moving=True, brake=False, gas=False):
+    if source == "dash":
+      return self.packer.make_can_msg_safety("ES_DashStatus", SUBARU_CAM_BUS, {"Cruise_Set_Speed": 60})
     if source == "switch":
       return self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Main": held})
     if source == "cruise":
@@ -222,6 +226,24 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
   def _outback_swipe_tick(self, dt=10_000):
     self.now_us += dt
     self.safety.set_timer(self.now_us)
+
+  def test_outback_swipe_requires_separate_flag(self):
+    self._outback_init(swipe=False)
+    self._outback_refresh_inputs(dt=100_000)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
+    self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+    self.assertTrue(self._tx(self._outback_adjust(cancel=True)))
+
+  def test_outback_swipe_dash_mode(self):
+    for signal, value in (("Cruise_State", 1), ("Cruise_State", 3), ("Conventional_Cruise", 1),
+                          ("Cruise_Set_Speed", 0), ("Cruise_Set_Speed", 255)):
+      with self.subTest(signal=signal, value=value):
+        self._outback_swipe_ready()
+        values = {"Cruise_Set_Speed": 60, signal: value}
+        self.assertTrue(self._rx(self.packer.make_can_msg_safety("ES_DashStatus", SUBARU_CAM_BUS, values)))
+        self.assertFalse(self._tx(self._outback_adjust(cruise_resume=True)))
+        self.assertTrue(self._tx(self._outback_adjust(cancel=True)))
 
   def test_outback_swipe_adjust_gating(self):
     self._outback_swipe_ready()
@@ -288,6 +310,8 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
           self.assertTrue(self._rx(self._user_gas_msg(True)))
         elif condition == "buttons":
           self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Main": 1})))
+          self.assertFalse(self._tx(self._outback_adjust()))
+          self._outback_refresh_inputs(streams=("switch",))
         else:
           self._outback_swipe_tick(150_001)
         self.assertTrue(self._tx(self._outback_adjust()))
@@ -440,8 +464,9 @@ class TestSubaruGen2TorqueStockLongitudinalSafety(TestSubaruStockLongitudinalSaf
     self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
     self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Resume": 1})))
     self.assertFalse(self._tx(self._outback_adjust(cruise_set=True)))
-    self.assertTrue(self._tx(self._outback_adjust()))
+    self.assertFalse(self._tx(self._outback_adjust()))
     self.assertTrue(self._rx(self.packer.make_can_msg_safety("Cruise_Buttons", SUBARU_ALT_BUS, {"Resume": 0})))
+    self.assertTrue(self._tx(self._outback_adjust()))
     self._outback_refresh_inputs(acc=True, dt=800_000)
     self.assertTrue(self._tx(self._outback_adjust(cruise_set=True)))
 

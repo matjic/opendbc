@@ -39,6 +39,7 @@
 #define SUBARU_ALT_BUS  1U
 #define SUBARU_CAM_BUS  2U
 
+#define SUBARU_PARAM_OUTBACK_SWIPE 32U
 #define SUBARU_SWIPE_MIN_INTERVAL 800000U
 #define SUBARU_SWIPE_INPUT_TIMEOUT 150000U
 
@@ -137,6 +138,16 @@ static void subaru_outback_lkas(int hud) {
 }
 
 static void subaru_rx_hook(const CANPacket_t *msg) {
+  if (safety_setup.subaru_outback_lkas && GET_FLAG(safety_setup.current_safety_param, SUBARU_PARAM_OUTBACK_SWIPE) &&
+      msg_matches(msg, MSG_SUBARU_ES_DashStatus, SUBARU_CAM_BUS)) {
+    // ES_DashStatus: conventional cruise, target and Cruise_State (1/3 = hold).
+    const uint8_t cruise_state = msg->data[7] >> 4U;
+    const uint8_t target = msg->data[5];
+    safety.subaru_dash_eligible = !GET_BIT(msg, 32U) && (cruise_state != 1U) && (cruise_state != 3U) &&
+                                  (target > 0U) && (target < 255U);
+    safety.subaru_dash_ts = safety_ts;
+  }
+
   const unsigned int alt_main_bus = safety_setup.subaru_gen2 ? SUBARU_ALT_BUS : SUBARU_MAIN_BUS;
 
   if (msg_matches(msg, MSG_SUBARU_Steering_Torque, SUBARU_MAIN_BUS)) {
@@ -274,21 +285,23 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     // assertions stay latched out until that release and the swipe debounce expire.
     bool valid_throttle = cruise_throttle == (uint32_t)SUBARU_LONG_LIMITS.inactive_gas;
     bool standalone_cancel = cruise_cancel && !cruise_set && !cruise_resume;
+    bool swipe_enabled = safety_setup.subaru_outback_lkas && GET_FLAG(safety_setup.current_safety_param, SUBARU_PARAM_OUTBACK_SWIPE);
     bool swipe_release = !cruise_cancel && !cruise_set && !cruise_resume &&
-                         safety_setup.subaru_outback_lkas && safety.subaru_swipe_active;
+                         swipe_enabled && !safety.subaru_driver_buttons && safety.subaru_swipe_active;
     if (valid_throttle && (standalone_cancel || swipe_release)) {
       safety.subaru_swipe_active = false;
     }
     bool interval_elapsed = !safety.subaru_swipe_seen ||
                             (safety_get_ts_elapsed(safety_ts, safety.subaru_swipe_ts) >= SUBARU_SWIPE_MIN_INTERVAL);
     bool fresh_swipe_inputs =
+        subaru_outback_input_fresh(safety.subaru_dash_ts, safety.subaru_dash_eligible) &&
         subaru_outback_input_fresh(safety.subaru_switch_ts, safety.subaru_switch_seen) &&
         subaru_outback_input_fresh(safety.subaru_cruise_ts, safety.subaru_cruise_seen) &&
         subaru_outback_input_fresh(safety.subaru_wheel_ts, safety.subaru_wheel_seen) &&
         subaru_outback_input_fresh(safety.subaru_brake_ts, safety.subaru_brake_seen) &&
         subaru_outback_input_fresh(safety.subaru_throttle_ts, safety.subaru_throttle_seen);
     bool swipe_adjust = valid_throttle && !cruise_cancel && (cruise_set != cruise_resume) &&
-                        safety_setup.subaru_outback_lkas && safety.controls_allowed && safety.acc_main_on &&
+                        swipe_enabled && safety.controls_allowed && safety.acc_main_on &&
                         safety.subaru_main_released &&
                         !safety.subaru_driver_buttons && !safety.subaru_swipe_active && interval_elapsed && fresh_swipe_inputs &&
                         safety.vehicle_moving && !safety.brake_pressed && !safety.gas_pressed;
@@ -331,6 +344,8 @@ static safety_config subaru_init(uint16_t param) {
 
   safety_setup.subaru_outback_lkas = safety_setup.subaru_gen2 && GET_FLAG(param, SUBARU_PARAM_OUTBACK_LKAS);
   safety.subaru_swipe_active = false;
+  safety.subaru_dash_eligible = false;
+  safety.subaru_dash_ts = 0U;
   safety.subaru_swipe_seen = false;
   safety.subaru_swipe_ts = 0U;
   subaru_common_init();
@@ -344,7 +359,16 @@ static safety_config subaru_init(uint16_t param) {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)
       {.msg = {{MSG_SUBARU_Cruise_Buttons, SUBARU_ALT_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     };
-    ret = BUILD_SAFETY_CFG(outback_rx_checks, SUBARU_GEN2_TX_MSGS);
+    if (GET_FLAG(param, SUBARU_PARAM_OUTBACK_SWIPE)) {
+      static const RxCheck swipe_rx_checks[] = {
+        SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)
+        {.msg = {{MSG_SUBARU_Cruise_Buttons, SUBARU_ALT_BUS, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+        {.msg = {{MSG_SUBARU_ES_DashStatus, SUBARU_CAM_BUS, 8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+      };
+      ret = BUILD_SAFETY_CFG(swipe_rx_checks, SUBARU_GEN2_TX_MSGS);
+    } else {
+      ret = BUILD_SAFETY_CFG(outback_rx_checks, SUBARU_GEN2_TX_MSGS);
+    }
   } else if (safety_setup.subaru_gen2) {
     static const RxCheck subaru_gen2_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS)

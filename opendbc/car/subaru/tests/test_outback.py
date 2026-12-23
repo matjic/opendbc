@@ -5,7 +5,7 @@ from typing import cast
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.subaru.carcontroller import CarController
-from opendbc.car.subaru.carstate import CarState
+from opendbc.car.subaru.carstate import CarState, advance_distance_sequence
 from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.subaru.values import CAR, DBC, CanBus, SubaruFlags, SubaruSafetyFlags
 from opendbc.car.common.conversions import Conversions as CV
@@ -20,6 +20,9 @@ class TestOutback(unittest.TestCase):
   CC: CarController
 
   def setUp(self):
+    self._init_outback()
+
+  def _init_outback(self):
     fp = gen_empty_fingerprint()
     fp[CanBus.alt][0x146] = 8
     model = CAR.SUBARU_OUTBACK
@@ -28,6 +31,7 @@ class TestOutback(unittest.TestCase):
     self.assertFalse(sp.intelligentCruiseButtonManagementAvailable)
     self.assertTrue(sp.pcmCruiseSpeed)
     self.assertEqual(cp.safetyConfigs[0].safetyParam, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS)
+    cp.safetyConfigs[0].safetyParam |= int(SubaruSafetyFlags.OUTBACK_SWIPE)
     self.ci = CarInterface(cp, sp)
     self.CS = cast(CarState, self.ci.CS)
     self.CC = cast(CarController, self.ci.CC)
@@ -158,7 +162,17 @@ class TestOutback(unittest.TestCase):
     frames = [self.packer.make_can_msg("Brake_Status", CanBus.alt, {"Brake": v}) for v in (1, 0)]
     cs = self.update(frames[0], self.hud(1), frames[1])
     self.assertFalse(cs.brakePressed)
+    self.assertTrue(cs.outbackSwipeInterrupted)
     self.assertFalse(cs.buttonEvents)
+
+  def test_transient_cruise_interruption(self):
+    for signal in ("Cruise_On", "Cruise_Activated"):
+      active = {"Cruise_On": 1, "Cruise_Activated": 1}
+      frames = [self.packer.make_can_msg("CruiseControl", CanBus.alt, {**active, signal: v}) for v in (0, 1)]
+      cs = self.update(*frames)
+      self.assertTrue(cs.cruiseState.enabled and cs.cruiseState.available)
+      self.assertTrue(cs.outbackSwipeInterrupted)
+      self.assertFalse(self.update().outbackSwipeInterrupted)
 
   def test_no_rise_after_lost_baseline(self):
     for gap in (160_000_000, 300_000_000):
@@ -201,7 +215,8 @@ class TestOutback(unittest.TestCase):
   def _swipe_cs(self, **state_overrides):
     self.CS.update(self.ci.can_parsers)
     state = structs.CarState(canValid=True, canTimeout=False, vEgo=15., canTimeNs=CAN_TIME_BASE_NS,
-                             esDistanceTsNanos=CAN_TIME_BASE_NS, cruiseControlTsNanos=CAN_TIME_BASE_NS)
+                             outbackDriverInputsTsNanos=CAN_TIME_BASE_NS,
+                             esDashStatusTsNanos=CAN_TIME_BASE_NS, esDistanceTsNanos=CAN_TIME_BASE_NS, cruiseControlTsNanos=CAN_TIME_BASE_NS)
     state.cruiseState.enabled = True
     state.cruiseState.available = True
     state.cruiseState.speedCluster = 15.
@@ -212,6 +227,8 @@ class TestOutback(unittest.TestCase):
       else:
         setattr(state, key, value)
     cs = SimpleNamespace(**{key: getattr(self.CS, key) for key in self.CS.__dict__ if key.endswith("_msg")})
+    cs.cruise_buttons_prev = self.CS.cruise_buttons_prev.copy()
+    cs.distance_sequence = None
     cs.out = state
     cs.es_distance_msg = {**self.CS.es_distance_msg, "COUNTER": 5}
     cs.ready = False
@@ -229,16 +246,240 @@ class TestOutback(unittest.TestCase):
       if refresh_feedback:
         can_time_ns = CAN_TIME_BASE_NS + now_nanos
         cs.out.canTimeNs = can_time_ns
+        cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = can_time_ns
         cs.out.esDistanceTsNanos = can_time_ns
         cs.out.cruiseControlTsNanos = can_time_ns
       if on_frame is not None:
         on_frame(i, cs)
+      cs.distance_sequence = advance_distance_sequence(cs.distance_sequence, int(cs.es_distance_msg["COUNTER"]))
       _, sends = self.CC.update(cc.as_reader(), cc_sp, cs, now_nanos)
       for address, data, bus in sends:
         if address == 0x221 and bus == CanBus.alt:
           parser.update([(now_nanos, [(address, data, bus)])])
           result.append(parser.vl["ES_Distance"].copy())
+          self.CC.observe_cleanup([(cs.out.canTimeNs + 1, [(address, data, bus + 0x80)])])
     return result
+
+  def test_ambiguous_jump_blocks_until_resynchronized(self):
+    def sample(counter):
+      return self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {"COUNTER": counter}))
+
+    self.assertFalse(sample(5).outbackSwipeInterrupted)
+    for counter in (13, 14):
+      self.assertTrue(sample(counter).outbackSwipeInterrupted)
+      self.assertTrue(self.update().outbackSwipeInterrupted)
+    self.assertTrue(sample(15).outbackSwipeInterrupted)
+    self.assertEqual(self.CS.distance_sequence, 15)
+    self.assertFalse(sample(0).outbackSwipeInterrupted)
+
+  def test_ordered_recovery_during_pending_cleanup(self):
+    for cancel in (False, True):
+      with self.subTest(cancel=cancel):
+        self._init_outback()
+        cs = self._swipe_cs()
+        self.assertTrue(self.CC.request_outback_swipe(1, 0))
+        self.assertEqual(self._swipe_frames(1, cs, times=[0])[0]["COUNTER"], 6)
+        for counter in (5, 13, 14, 15):
+          self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {"COUNTER": counter}))
+        cs.distance_sequence = self.CS.distance_sequence
+        cs.es_distance_msg = self.CS.es_distance_msg
+        cc = structs.CarControl()
+        cc.cruiseControl.cancel = cancel
+        _, sends = self.CC.update(cc.as_reader(), structs.CarControlSP(), cs, 500_000_000)
+        self.assertEqual([(d[1] & 15, d[7] & 7) for a, d, b in sends if a == 0x221], [(0, int(cancel))])
+
+  def test_cached_factory_cancel_until_neutral(self):
+    self.assertTrue(self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {"Cruise_Cancel": 1})).outbackFactoryCancel)
+    for _ in range(4):
+      self.assertTrue(self.update().outbackFactoryCancel)
+    self.assertFalse(self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {})).outbackFactoryCancel)
+
+  def test_batched_factory_action_and_stop(self):
+    for signal in ("Cruise_Set", "Cruise_Resume", "Cruise_Fault"):
+      held = self.packer.make_can_msg("ES_Distance", CanBus.alt, {signal: 1})
+      neutral = self.packer.make_can_msg("ES_Distance", CanBus.alt, {})
+      self.assertTrue(self.update(held, neutral).outbackSwipeInterrupted)
+      self.assertFalse(self.update().outbackSwipeInterrupted)
+      self.assertTrue(self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {signal: 1})).outbackSwipeInterrupted)
+      self.assertTrue(self.update().outbackSwipeInterrupted)
+      self.assertFalse(self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {})).outbackSwipeInterrupted)
+    wheels = ("FL", "FR", "RL", "RR")
+    cs = self.update(*(self.packer.make_can_msg("Wheel_Speeds", CanBus.alt, dict.fromkeys(wheels, speed)) for speed in (0, 50)))
+    self.assertFalse(cs.standstill)
+    self.assertTrue(cs.outbackSwipeInterrupted)
+    self.assertFalse(self.update().outbackSwipeInterrupted)
+
+  def test_dash_interruption_and_cached_hold(self):
+    active = {"Cruise_Set_Speed": 60}
+    for field, value in (("Cruise_State", 1), ("Cruise_State", 3), ("Conventional_Cruise", 1),
+                         ("Cruise_Set_Speed", 0), ("Cruise_Set_Speed", 255)):
+      with self.subTest(field=field, value=value):
+        def dash(values):
+          return self.packer.make_can_msg("ES_DashStatus", CanBus.camera, values)
+        cs = self.update(dash({**active, field: value}), dash(active))
+        self.assertTrue(cs.outbackSwipeInterrupted)
+        self.assertEqual(cs.esDashStatusTsNanos, self.now)
+        self.assertFalse(self.update().outbackSwipeInterrupted)
+    self.update(dash({**active, "Cruise_State": 1}))
+    self.assertTrue(self.update().outbackSwipeInterrupted)
+    self.assertFalse(self.update(dash(active)).outbackSwipeInterrupted)
+
+  def test_recovery_in_same_drain_breaks_continuity(self):
+    values = {"ES_DashStatus": {"Cruise_Set_Speed": 60}, "CruiseControl": {"Cruise_On": 1, "Cruise_Activated": 1},
+              "Wheel_Speeds": dict.fromkeys(("FL", "FR", "RL", "RR"), 50)}
+    for missing in ("ES_DashStatus", "ES_Distance", "CruiseControl", "Cruise_Buttons", "Throttle", "Brake_Status", "Wheel_Speeds"):
+      with self.subTest(missing=missing):
+        self._init_outback()
+        packets = []
+        for i in range(8):
+          frames = [self.packer.make_can_msg(st.name, cp.bus, values.get(st.name, {}))
+                    for cp in self.ci.can_parsers.values() for st in cp.message_states.values()
+                    if st.name != missing or i == 0 or i >= 6]
+          packets.append((CAN_TIME_BASE_NS + i * 50_000_000, frames))
+        self.ci.update(packets[:1])
+        state, _ = self.ci.update(packets[1:7])
+        self.assertTrue(state.canValid and state.outbackSwipeInterrupted)
+        self.assertFalse(self.ci.update(packets[7:])[0].outbackSwipeInterrupted)
+
+  def test_partial_can_outage_with_other_messages_current(self):
+    values = {"ES_DashStatus": {"Cruise_Set_Speed": 60}, "CruiseControl": {"Cruise_On": 1, "Cruise_Activated": 1},
+              "Wheel_Speeds": dict.fromkeys(("FL", "FR", "RL", "RR"), 50)}
+    for missing in ("ES_DashStatus", "ES_Distance", "CruiseControl", "Cruise_Buttons", "Throttle", "Brake_Status", "Wheel_Speeds"):
+      with self.subTest(missing=missing):
+        self._init_outback()
+        for i in range(7):
+          now = CAN_TIME_BASE_NS + i * 50_000_000
+          frames = [self.packer.make_can_msg(st.name, cp.bus, values.get(st.name, {}))
+                    for cp in self.ci.can_parsers.values() for st in cp.message_states.values()
+                    if st.name != missing or i == 0 or i >= 5]
+          state, _ = self.ci.update([(now, frames)])
+          self.assertTrue(state.canValid and not state.canTimeout)
+          if i in (4, 5, 6):
+            self.assertTrue(self.CC.request_outback_swipe(1, now))
+            _, sends = self.CC.update(structs.CarControl().as_reader(), structs.CarControlSP(), self.CS, now)
+            self.assertEqual([data[7] & 7 for addr, data, _ in sends if addr == 0x221], [] if i < 6 else [4])
+
+  def test_stale_dash_blocks_press_only(self):
+    cs = self._swipe_cs(esDashStatusTsNanos=CAN_TIME_BASE_NS - SWIPE_FEEDBACK_FRESH_NS - 1)
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self.assertEqual(self._swipe_frames(1, cs, times=[0], refresh_feedback=False), [])
+    cs.out.esDashStatusTsNanos += 1
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self.assertEqual(len(self._swipe_frames(1, cs, times=[0], refresh_feedback=False)), 1)
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = 0
+    self.assertEqual(len(self._swipe_frames(1, cs, times=[50_000_000], refresh_feedback=False)), 1)
+
+  def test_reordered_factory_samples_do_not_alias_wrap(self):
+    cs = self._swipe_cs()
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self.assertEqual(self._swipe_frames(1, cs, times=[0])[0]["COUNTER"], 6)
+    for i, counter in enumerate((5, 4, 5)):
+      self.update(self.packer.make_can_msg("ES_Distance", CanBus.alt, {"COUNTER": counter}))
+      cs.distance_sequence = self.CS.distance_sequence
+      self.assertEqual(cs.distance_sequence, 5)
+      cs.es_distance_msg["COUNTER"] = counter
+      self.assertEqual(self._swipe_frames(1, cs, times=[(i + 1) * 10_000_000]), [])
+    self.assertEqual(self._swipe_frames(1, cs, times=[50_000_000])[0]["COUNTER"], 7)
+
+  def test_repeat_factory_and_held_cancel(self):
+    cs = self._swipe_cs()
+    factory = self.packer.make_can_msg("ES_Distance", CanBus.alt, {"COUNTER": 5})
+    self.update(factory)
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self.assertEqual(self._swipe_frames(1, cs, times=[0])[0]["COUNTER"], 6)
+    self.update(factory)
+    cs.distance_sequence = self.CS.distance_sequence
+    cs.out.esDistanceTsNanos += 10_000_000
+    cs.out.canTimeNs += 10_000_000
+    cc = structs.CarControl()
+    cc.cruiseControl.cancel = True
+    for i in range(3):
+      _, sends = self.CC.update(cc.as_reader(), structs.CarControlSP(), cs, (i + 1) * 10_000_000)
+      self.assertEqual([(d[1] & 15, d[7] & 7) for a, d, b in sends if a == 0x221 and b == CanBus.alt], [(7 + i, 1)])
+
+  def test_missing_and_late_cleanup_return_block_new_assertions(self):
+    cs = self._swipe_cs()
+    now = CAN_TIME_BASE_NS
+    self.assertTrue(self.CC.request_outback_swipe(1, now))
+    self._swipe_frames(1, cs, times=[now])
+    cs.out.canTimeNs += 50_000_000
+    _, sends = self.CC.update(structs.CarControl().as_reader(), structs.CarControlSP(), cs, now + 50_000_000)
+    addr, data, bus = next(frame for frame in sends if frame[0] == 0x221)
+    self.assertFalse(self.CC.request_outback_swipe(1, now + 800_000_000))
+    echo = (addr, data, bus + 0x80)
+    self.CC.observe_cleanup([(cs.out.canTimeNs, [echo]), (cs.out.canTimeNs + SWIPE_FEEDBACK_FRESH_NS + 1, [echo])])
+    self.assertFalse(self.CC.request_outback_swipe(1, now + 900_000_000))
+
+  def test_rejected_cleanup_blocks_until_confirmed_cancel(self):
+    libsafety, packet = self._outback_panda()
+    cs = self._swipe_cs()
+    start = CAN_TIME_BASE_NS
+    self._outback_panda_rx(libsafety, packet, start)
+    self.assertTrue(self.CC.request_outback_swipe(1, start))
+    self.assertTrue(self._outback_panda_send(libsafety, packet, cs, start)[0][3])
+    addr, data, bus = self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Set": 1})
+    self.assertTrue(libsafety.safety_rx_hook(packet(addr, bus, data)))
+    release = start + 50_000_000
+    addr, data, bus, accepted, _ = self._outback_panda_send(libsafety, packet, cs, release)[0]
+    self.assertFalse(accepted)
+    self.ci.update([(release + 1, [(addr, data, bus + 0xC0)])])
+    now = start + 1_000_000_000
+    self._outback_panda_rx(libsafety, packet, now)
+    self.assertFalse(self.CC.request_outback_swipe(1, now))
+    cc = structs.CarControl()
+    cc.cruiseControl.cancel = True
+    cs.out.canTimeNs = now
+    _, sends = self.CC.update(cc.as_reader(), structs.CarControlSP(), cs, now)
+    cancel = next(d for a, d, b in sends if a == addr and b == bus)
+    self.assertTrue(libsafety.safety_tx_hook(packet(addr, bus, cancel)))
+    self.ci.update([(now + 1, [(addr, data, bus + 0x80), (addr, cancel, bus)])])
+    self.assertFalse(self.CC.request_outback_swipe(1, now))
+    self.ci.update([(now + 2, [(addr, cancel, bus + 0x80)])])
+    self.assertTrue(self.CC.request_outback_swipe(1, now + 3))
+
+  def test_swipe_default_disabled(self):
+    self.CC.CP.safetyConfigs[0].safetyParam = int(SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.OUTBACK_LKAS)
+    self.assertFalse(self.CC.request_outback_swipe(1, 0))
+
+  def test_host_cancel_after_assertion(self):
+    cs = self._swipe_cs()
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self.assertEqual(self._swipe_frames(1, cs, times=[0])[0]["COUNTER"], 6)
+    cs.cruise_buttons_prev["Set"] = 1
+    cc = structs.CarControl.new_message()
+    cc.cruiseControl.cancel = True
+    _, sends = self.CC.update(cc.as_reader(), structs.CarControlSP(), cs, 10_000_000)
+    self.assertEqual([(d[1] & 15, d[7] & 7) for a, d, b in sends if a == 0x221 and b == CanBus.alt], [(7, 1)])
+    self.assertEqual(self.CC.frames_left, 0)
+
+  def test_defer_release_during_driver_input(self):
+    cs = self._swipe_cs()
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self._swipe_frames(1, cs, times=[0])
+    for source, key in ((cs.es_distance_msg, "Cruise_Set"), (cs.es_distance_msg, "Cruise_Resume"), (cs.cruise_buttons_prev, "Set")):
+      source[key] = 1
+      cs.es_distance_msg["COUNTER"] += 1
+      start = cs.es_distance_msg["COUNTER"] * 10_000_000
+      self.assertEqual(self._swipe_frames(1, cs, times=[start, start + 5_000_000]), [])
+      source[key] = 0
+    frames = self._swipe_frames(1, cs, times=[90_000_000, 100_000_000])
+    self.assertEqual([(f["COUNTER"], f["Cruise_Set"], f["Cruise_Resume"]) for f in frames], [(9, 0, 0)])
+
+  def test_empty_can_drain_preserves_cleanup(self):
+    cs = self._swipe_cs()
+    self.assertTrue(self.CC.request_outback_swipe(1, 0))
+    self._swipe_frames(1, cs, times=[0])
+    cs.out.canTimeNs = 0
+    self.assertEqual(self._swipe_frames(1, cs, times=[50_000_000], refresh_feedback=False), [])
+    self.assertEqual(self.CC.frames_left, 1)
+    frames = self._swipe_frames(1, cs, times=[60_000_000, 70_000_000])
+    self.assertEqual([(f["Cruise_Set"], f["Cruise_Resume"]) for f in frames], [(0, 0)])
+
+  def test_batched_interruption_blocks_press(self):
+    for field in ("gasPressedAny", "outbackFactoryCancel", "outbackSwipeInterrupted"):
+      self.assertTrue(self.CC.request_outback_swipe(1, 0))
+      self.assertEqual(self._swipe_frames(1, self._swipe_cs(**{field: True})), [])
+      self.assertEqual(self.CC.frames_left, 0)
 
   def _outback_panda(self):
     from opendbc.safety.tests.libsafety.libsafety_py import libsafety, make_CANPacket
@@ -253,6 +494,7 @@ class TestOutback(unittest.TestCase):
   def _outback_panda_rx(self, libsafety, make_CANPacket, now_nanos, *, acc=True):
     libsafety.set_timer(now_nanos // 1000)
     frames = [
+      self.packer.make_can_msg("ES_DashStatus", CanBus.camera, {"Cruise_Set_Speed": 60}),
       self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Main": 0, "Set": 0, "Resume": 0}),
       self.packer.make_can_msg("CruiseControl", CanBus.alt, {"Cruise_On": 1, "Cruise_Activated": int(acc)}),
       self.packer.make_can_msg("Wheel_Speeds", CanBus.alt, {wheel: 10 for wheel in ("FR", "FL", "RR", "RL")}),
@@ -265,15 +507,19 @@ class TestOutback(unittest.TestCase):
   def _outback_panda_send(self, libsafety, make_CANPacket, cs, now_nanos, parser=None, refresh_feedback=True):
     if refresh_feedback:
       cs.out.canTimeNs = now_nanos
+      cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = now_nanos
       cs.out.esDistanceTsNanos = now_nanos
       cs.out.cruiseControlTsNanos = now_nanos
     cc = structs.CarControl.new_message()
+    cs.distance_sequence = advance_distance_sequence(cs.distance_sequence, int(cs.es_distance_msg["COUNTER"]))
     _, sends = self.CC.update(cc.as_reader(), structs.CarControlSP(), cs, now_nanos)
     result = []
     for address, data, bus in sends:
       if address == 0x221 and bus == CanBus.alt:
         libsafety.set_timer(now_nanos // 1000)
         accepted = libsafety.safety_tx_hook(make_CANPacket(address, bus, data))
+        if accepted:
+          self.CC.observe_cleanup([(cs.out.canTimeNs + 1, [(address, data, bus + 0x80)])])
         parsed = None
         if parser is not None:
           parser.update([(now_nanos, [(address, data, bus)])])
@@ -426,6 +672,7 @@ class TestOutback(unittest.TestCase):
     def rx(now_nanos):
       libsafety.set_timer(now_nanos // 1000)
       frames = [
+        self.packer.make_can_msg("ES_DashStatus", CanBus.camera, {"Cruise_Set_Speed": 60}),
         self.packer.make_can_msg("Cruise_Buttons", CanBus.alt, {"Main": 0, "Set": 0, "Resume": 0}),
         self.packer.make_can_msg("CruiseControl", CanBus.alt, {"Cruise_On": 1, "Cruise_Activated": 1}),
         self.packer.make_can_msg("Wheel_Speeds", CanBus.alt, {wheel: 10 for wheel in ("FR", "FL", "RR", "RL")}),
@@ -441,15 +688,20 @@ class TestOutback(unittest.TestCase):
 
     def send(now_nanos):
       cs.out.canTimeNs = now_nanos
+      cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = now_nanos
       cs.out.esDistanceTsNanos = now_nanos
       cs.out.cruiseControlTsNanos = now_nanos
+      cs.distance_sequence = advance_distance_sequence(cs.distance_sequence, int(cs.es_distance_msg["COUNTER"]))
       _, sends = self.CC.update(cc.as_reader(), cc_sp, cs, now_nanos)
       result = []
       for frame in sends:
         address, _, bus = frame
         if address == 0x221 and bus == CanBus.alt:
           libsafety.set_timer(now_nanos // 1000)
-          result.append((frame, libsafety.safety_tx_hook(packet(frame))))
+          accepted = libsafety.safety_tx_hook(packet(frame))
+          if accepted:
+            self.CC.observe_cleanup([(cs.out.canTimeNs + 1, [(address, frame[1], bus + 0x80)])])
+          result.append((frame, accepted))
       return result
 
     start_ns = 1_000_000_000
@@ -602,6 +854,7 @@ class TestOutback(unittest.TestCase):
     )
     for index, (name, baseline, steps, expected, release_follow) in enumerate(cases):
       with self.subTest(case=name):
+        self._init_outback()
         libsafety, make_CANPacket = self._outback_panda()
         parser = CANParser(DBC[CAR.SUBARU_OUTBACK][Bus.pt], [("ES_Distance", float("nan"))], CanBus.alt)
         base_ns = (index + 1) * 1_000_000_000
@@ -609,6 +862,7 @@ class TestOutback(unittest.TestCase):
         cs.es_distance_msg["COUNTER"] = baseline
         cs.es_distance_msg["Car_Follow"] = 0
         cs.out.canTimeNs = base_ns
+        cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = base_ns
         cs.out.esDistanceTsNanos = base_ns
         cs.out.cruiseControlTsNanos = base_ns
         self._outback_panda_rx(libsafety, make_CANPacket, base_ns)
@@ -632,6 +886,7 @@ class TestOutback(unittest.TestCase):
               cs.es_distance_msg["Car_Follow"] = 1
               if counter != last_counter:
                 cs.out.canTimeNs = now_nanos
+                cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = now_nanos
                 cs.out.esDistanceTsNanos = now_nanos
                 last_counter = counter
           self._outback_panda_rx(libsafety, make_CANPacket, now_nanos)
@@ -656,6 +911,7 @@ class TestOutback(unittest.TestCase):
   def test_outback_swipe_stale_feedback_preserves_release_through_panda(self):
     for index, stale_stream in enumerate(("es_distance", "cruise_control")):
       with self.subTest(stale=stale_stream):
+        self._init_outback()
         libsafety, make_CANPacket = self._outback_panda()
         parser = CANParser(DBC[CAR.SUBARU_OUTBACK][Bus.pt], [("ES_Distance", float("nan"))], CanBus.alt)
         start_ns = (index + 1) * 1_000_000_000
@@ -663,6 +919,7 @@ class TestOutback(unittest.TestCase):
         cs.es_distance_msg["COUNTER"] = 5
         cs.es_distance_msg["Car_Follow"] = 0
         cs.out.canTimeNs = start_ns
+        cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = start_ns
         cs.out.esDistanceTsNanos = start_ns
         cs.out.cruiseControlTsNanos = start_ns
         self._outback_panda_rx(libsafety, make_CANPacket, start_ns)
@@ -678,6 +935,7 @@ class TestOutback(unittest.TestCase):
         for now_nanos in (release_ns, release_ns + 10_000_000):
           stale_ts = now_nanos - 150_000_001
           cs.out.canTimeNs = now_nanos
+          cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = now_nanos
           if stale_stream == "es_distance":
             cs.out.esDistanceTsNanos = stale_ts
             cs.out.cruiseControlTsNanos = now_nanos
@@ -692,6 +950,7 @@ class TestOutback(unittest.TestCase):
         restore_ns = release_ns + 20_000_000
         cs.es_distance_msg["COUNTER"] = 6
         cs.out.canTimeNs = restore_ns
+        cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = restore_ns
         cs.out.esDistanceTsNanos = restore_ns
         cs.out.cruiseControlTsNanos = restore_ns
         self._outback_panda_rx(libsafety, make_CANPacket, restore_ns)
@@ -715,6 +974,7 @@ class TestOutback(unittest.TestCase):
     cs.es_distance_msg["COUNTER"] = 5
     cs.es_distance_msg["Car_Follow"] = 0
     cs.out.canTimeNs = start_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = start_ns
     cs.out.esDistanceTsNanos = start_ns
     cs.out.cruiseControlTsNanos = start_ns
     self._outback_panda_rx(libsafety, make_CANPacket, start_ns)
@@ -731,6 +991,7 @@ class TestOutback(unittest.TestCase):
     for now_nanos in (stale_ns, stale_ns + 10_000_000):
       stale_ts = now_nanos - 150_000_001
       cs.out.canTimeNs = now_nanos
+      cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = now_nanos
       cs.out.esDistanceTsNanos = stale_ts
       cs.out.cruiseControlTsNanos = stale_ts
       self._outback_panda_rx(libsafety, make_CANPacket, now_nanos)
@@ -741,6 +1002,7 @@ class TestOutback(unittest.TestCase):
     restore_ns = stale_ns + 20_000_000
     cs.es_distance_msg["COUNTER"] = 6
     cs.out.canTimeNs = restore_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = restore_ns
     cs.out.esDistanceTsNanos = restore_ns
     cs.out.cruiseControlTsNanos = restore_ns
     self._outback_panda_rx(libsafety, make_CANPacket, restore_ns)
@@ -761,6 +1023,7 @@ class TestOutback(unittest.TestCase):
     cs.es_distance_msg["COUNTER"] = 5
     cs.es_distance_msg["Car_Follow"] = 0
     cs.out.canTimeNs = base_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = base_ns
     cs.out.esDistanceTsNanos = base_ns
     cs.out.cruiseControlTsNanos = base_ns
     self.assertTrue(self.CC.request_outback_swipe(1, now_nanos=base_ns))
@@ -783,12 +1046,13 @@ class TestOutback(unittest.TestCase):
   def test_outback_swipe_missing_or_invalid_feedback_preserves_pending_cleanup(self):
     for index, mode in enumerate(("missing_es", "missing_cruise", "invalid", "timeout")):
       with self.subTest(mode=mode):
-        self.CC.reset_outback_swipe()
+        self._init_outback()
         cs = self._swipe_cs()
         base_ns = (index + 1) * 1_000_000_000
         cs.es_distance_msg["COUNTER"] = 5
         cs.es_distance_msg["Car_Follow"] = 0
         cs.out.canTimeNs = base_ns
+        cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = base_ns
         cs.out.esDistanceTsNanos = base_ns
         cs.out.cruiseControlTsNanos = base_ns
         self.assertTrue(self.CC.request_outback_swipe(1, now_nanos=base_ns))
@@ -812,7 +1076,7 @@ class TestOutback(unittest.TestCase):
 
         times = [base_ns, base_ns + 10_000_000, base_ns + 50_000_000]
         frames = self._swipe_frames(1, cs=cs, on_frame=break_feedback, times=times, refresh_feedback=False)
-        self.assertEqual([(f["COUNTER"], int(f["Car_Follow"])) for f in frames], [(6, 0), (6, 0)])
+        self.assertEqual([(f["COUNTER"], int(f["Car_Follow"])) for f in frames], [(6, 0), (7, 0)])
         self.assertEqual(self.CC.frames_left, 0)
 
   def test_outback_swipe_release_counter_full_wrap_alias(self):
@@ -821,13 +1085,17 @@ class TestOutback(unittest.TestCase):
     cs.es_distance_msg["COUNTER"] = 5
     cs.es_distance_msg["Car_Follow"] = 0
     cs.out.canTimeNs = base_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = base_ns
     cs.out.esDistanceTsNanos = base_ns
     cs.out.cruiseControlTsNanos = base_ns
     self.assertTrue(self.CC.request_outback_swipe(1, now_nanos=base_ns))
 
     def wrap(i, state):
       if i == 1:
-        # A full 16-frame factory wrap between control ticks returns to the baseline counter.
+        # A full batch returns to the baseline counter but advances the sequence.
+        self.update(*(self.packer.make_can_msg("ES_Distance", CanBus.alt, {"COUNTER": n % 16}) for n in range(5, 22)))
+        state.distance_sequence = self.CS.distance_sequence
+        self.assertEqual(state.distance_sequence, 21)
         state.es_distance_msg["COUNTER"] = 5
         state.es_distance_msg["Car_Follow"] = 1
         state.out.canTimeNs = base_ns + 10_000_000
@@ -844,6 +1112,7 @@ class TestOutback(unittest.TestCase):
     cs.es_distance_msg["COUNTER"] = 5
     cs.es_distance_msg["Car_Follow"] = 0
     cs.out.canTimeNs = base_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = base_ns
     cs.out.esDistanceTsNanos = base_ns
     cs.out.cruiseControlTsNanos = base_ns
     self.assertTrue(self.CC.request_outback_swipe(1, now_nanos=base_ns))
@@ -918,6 +1187,7 @@ class TestOutback(unittest.TestCase):
     cs = self._swipe_cs()
     base_ns = CAN_TIME_BASE_NS
     cs.out.canTimeNs = base_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = base_ns
     cs.out.esDistanceTsNanos = base_ns - SWIPE_FEEDBACK_FRESH_NS
     cs.out.cruiseControlTsNanos = base_ns - SWIPE_FEEDBACK_FRESH_NS
     self.assertTrue(self.CC.request_outback_swipe(1, now_nanos=base_ns))
@@ -929,6 +1199,7 @@ class TestOutback(unittest.TestCase):
     cs = self._swipe_cs()
     can_ns = CAN_TIME_BASE_NS
     cs.out.canTimeNs = can_ns
+    cs.out.outbackDriverInputsTsNanos = cs.out.esDashStatusTsNanos = can_ns
     cs.out.esDistanceTsNanos = can_ns - 100_000_000
     cs.out.cruiseControlTsNanos = can_ns - 100_000_000
     # Host monotonic time is far beyond the CAN samples, as after a suspend or clock jump.

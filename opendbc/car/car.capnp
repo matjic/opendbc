@@ -201,6 +201,9 @@ struct CarState {
   cruiseControlTsNanos @64 :UInt64;  # Raw accepted CruiseControl sample timestamp
   outbackFactoryCancel @66 :Bool;  # Any accepted ES_Distance sample in this CarState update
   canTimeNs @67 :UInt64;  # Latest accepted CAN event timestamp across parsers
+  outbackSwipeInterrupted @68 :Bool;  # Driver input, invalid feedback or cruise interruption in this update
+  esDashStatusTsNanos @69 :UInt64;  # Last accepted Outback mode, HOLD and target sample
+  outbackDriverInputsTsNanos @70 :UInt64;  # Oldest accepted switch, brake, wheel or throttle sample
   stockFcw @31 :Bool;
   espDisabled @32 :Bool;
   accFaulted @42 :Bool;

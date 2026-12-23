@@ -122,11 +122,12 @@ class CarController(CarControllerBase, SnGCarController, OutbackSwipeInterface):
                                                         self.CP.openpilotLongitudinalControl, cruise_brake > 0, cruise_throttle))
       else:
         if pcm_cancel_cmd:
-          self.reset_outback_swipe()
+          cancel_counter = self.outback_cancel_counter(CS)
           if not (self.CP.flags & SubaruFlags.HYBRID):
-            cancel_counter = self.outback_cancel_counter(CS)
             bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
-            can_sends.append(subarucan.create_es_distance(self.packer, cancel_counter, CS.es_distance_msg, bus, pcm_cancel_cmd))
+            msg = subarucan.create_es_distance(self.packer, cancel_counter, CS.es_distance_msg, bus, pcm_cancel_cmd)
+            self.track_cleanup(CS, msg)
+            can_sends.append(msg)
         else:
           can_sends.extend(self.update_outback_swipe(CS, CC, self.packer, self.frame, now_nanos))
 

@@ -363,6 +363,8 @@ typedef struct {
   bool subaru_throttle_seen;
   bool subaru_driver_buttons;
   bool subaru_swipe_active;
+  bool subaru_dash_eligible;
+  uint32_t subaru_dash_ts;
   bool subaru_swipe_seen;
   uint32_t subaru_swipe_ts;
 

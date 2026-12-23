@@ -1,4 +1,4 @@
-from opendbc.car import get_safety_config, structs, uds
+from opendbc.car import CanData, get_safety_config, structs, uds
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.subaru.carcontroller import CarController
@@ -7,8 +7,14 @@ from opendbc.car.subaru.values import CAR, GLOBAL_ES_ADDR, SubaruFlags, SubaruSa
 
 
 class CarInterface(CarInterfaceBase):
+  CC: CarController
   CarState = CarState
   CarController = CarController
+
+  def update(self, can_packets: list[tuple[int, list[CanData]]]) -> tuple[structs.CarState, structs.CarStateSP]:
+    state = super().update(can_packets)
+    self.CC.observe_cleanup(can_packets)
+    return state
 
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate: CAR, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
